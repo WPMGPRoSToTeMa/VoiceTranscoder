@@ -503,9 +503,9 @@ plugin_info_t Plugin_info = {
 	META_INTERFACE_VERSION,  // ifvers
 	"VoiceTranscoder",       // name
 	VOICETRANSCODER_VERSION, // version
-	"2020.03.06",            // date
+	"2026.12.21",            // date
 	"WPMG.PRoSToC0der",      // author
-	"http://vtc.wpmg.ru/",   // url
+	"https://github.com/cofyye/VoiceTranscoder", // url
 	"VTC",                   // logtag, all caps please
 	PT_ANYTIME,              // (when) loadable
 	PT_ANYTIME,              // (when) unloadable

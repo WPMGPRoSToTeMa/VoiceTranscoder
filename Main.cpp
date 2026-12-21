@@ -40,7 +40,8 @@ bool g_fThreadModeEnabled;
 Module g_engineModule;
 FunctionHook_Beginning g_hookSvParseVoiceData;
 
-bool g_isUnregisteredVoiceCvars;
+// An engine that announces no codec and gives no hook for it: the signon messages have to
+bool g_isCodecInSignon;
 
 size_t g_oldVoiceQuality;
 
@@ -306,7 +307,7 @@ void OnServerActivated(edict_t *pEdictList, int nEdictCount, int nClientMax) {
 	VTC_ExecConfig();
 	VTC_UpdateCodecs();
 
-	if (g_isUnregisteredVoiceCvars) {
+	if (g_isCodecInSignon) {
 		MESSAGE_BEGIN(MSG_INIT, SVC_VOICEINIT);
 		WRITE_STRING("voice_speex");
 		WRITE_BYTE((size_t)CVAR_GET_FLOAT("sv_voicequality"));
@@ -358,7 +359,7 @@ void OnFrameStarted() {
 		VTC_UpdateCodecs();
 
 		// TODO: this is very bad
-		if (g_isUnregisteredVoiceCvars) {
+		if (g_isCodecInSignon) {
 			MESSAGE_BEGIN(MSG_INIT, SVC_VOICEINIT);
 			WRITE_STRING("voice_speex");
 			WRITE_BYTE(g_oldVoiceQuality);
@@ -558,6 +559,7 @@ C_DLLEXPORT int Meta_Attach(PLUG_LOADTIME now, META_FUNCTIONS *pFunctionTable, m
 		g_hookSvParseVoiceData.Create(pfnSvParseVoiceData, &SV_ParseVoiceData_Hook);
 	} else {
 		EngineUTIL::GetRehldsAPI()->GetHookchains()->HandleNetCommand()->registerHook((void(*)(IRehldsHook_HandleNetCommand *, IGameClient *, int8))&HandleNetCommand_Hook);
+		EngineUTIL::GetRehldsAPI()->GetHookchains()->SV_WriteVoiceCodec()->registerHook(&SV_WriteVoiceCodec_Hook);
 	}
 
 	g_engfuncs.pfnAddServerCommand("VTC_Path", &VTC_Path);
@@ -598,6 +600,7 @@ C_DLLEXPORT int Meta_Detach(PLUG_LOADTIME now, PL_UNLOAD_REASON reason) {
 	}
 	else {
 		EngineUTIL::GetRehldsAPI()->GetHookchains()->HandleNetCommand()->unregisterHook((void(*)(IRehldsHook_HandleNetCommand *, IGameClient *, int8))&HandleNetCommand_Hook);
+		EngineUTIL::GetRehldsAPI()->GetHookchains()->SV_WriteVoiceCodec()->unregisterHook(&SV_WriteVoiceCodec_Hook);
 	}
 	g_engineModule.Close();
 
@@ -612,6 +615,15 @@ void HandleNetCommand_Hook(IRehldsHook_HandleNetCommand *chain, IGameClient *cli
 	}
 
 	chain->callNext(client, netcmd);
+}
+
+// ReHLDS itself would end the signon with an empty codec name
+void SV_WriteVoiceCodec_Hook(IRehldsHook_SV_WriteVoiceCodec *chain, sizebuf_t *message) {
+	char codec[] = "voice_speex";
+
+	EngineUTIL::MSG_WriteUInt8_UnSafe(message, SVC_VOICEINIT);
+	EngineUTIL::MSG_WriteBuf_UnSafe(message, codec, sizeof(codec));
+	EngineUTIL::MSG_WriteUInt8_UnSafe(message, g_oldVoiceQuality);
 }
 
 // Every packet counts for at least one frame, or packets that hold next to nothing would have no limit
@@ -989,7 +1001,7 @@ void VTC_InitCvars(void) {
 	if (CVAR_GET_POINTER("sv_voicecodec") == nullptr) {
 		CVAR_REGISTER(&g_cvarVoiceQuality);
 
-		g_isUnregisteredVoiceCvars = true;
+		g_isCodecInSignon = !EngineUTIL::IsReHLDS();
 	}
 }
 

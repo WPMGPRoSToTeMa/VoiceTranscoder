@@ -91,6 +91,7 @@ extern void OnFrameStarted();
 
 extern void SV_ParseVoiceData_Hook(client_t *client);
 extern void HandleNetCommand_Hook(IRehldsHook_HandleNetCommand *chain, IGameClient *client, uint8_t netcmd);
+extern void SV_WriteVoiceCodec_Hook(IRehldsHook_SV_WriteVoiceCodec *chain, sizebuf_t *message);
 
 extern void VTC_InitCvars(void);
 extern void VTC_InitAPI(void);

@@ -562,6 +562,17 @@ static void TestTwoOldTalkers() {
 	Check(GetSteamId(Heard(STEAM_LISTENER)) == firstId, "and each keeps his own");
 }
 
+static void TestCodecAnnouncement() {
+	byte data[64];
+	sizebuf_t message = {};
+	message.data = data;
+	message.maxsize = sizeof(data);
+	SV_WriteVoiceCodec_Hook(nullptr, &message);
+
+	const char expected[] = "\x34" "voice_speex\0\x05";
+	Check(message.cursize == sizeof(expected) - 1 && memcmp(data, expected, message.cursize) == 0, "a client that spawns is told voice_speex and the quality 5");
+}
+
 int main() {
 	StartEngine();
 
@@ -573,6 +584,7 @@ int main() {
 	TestLimitOfPacketsWithoutSound();
 	TestLoudOldVoice();
 	TestTwoOldTalkers();
+	TestCodecAnnouncement();
 
 	printf(g_failedCount ? "%d FAILED\n" : "all right\n", g_failedCount);
 	return g_failedCount != 0;

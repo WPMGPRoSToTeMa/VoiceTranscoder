@@ -508,6 +508,39 @@ static void TestLimitOfPacketsWithoutSound() {
 	}
 }
 
+static void TestLoudOldVoice() {
+	void *decoder = speex_decoder_init(&speex_nb_mode);
+	int enhancement = 1;
+	speex_decoder_ctl(decoder, SPEEX_SET_ENH, &enhancement);
+	SpeexBits bits;
+	speex_bits_init(&bits);
+
+	VoiceCodec_Speex codec(5);
+	std::vector<int16_t> speech = Speech(8000, 5, 40000);
+	int loudSampleCount = 0, wrongSampleCount = 0;
+	for (size_t position = 0; position + 160 <= speech.size(); position += 160) {
+		uint8_t encoded[SPEEX_FRAME];
+		codec.Encode(&speech[position], 160, encoded, sizeof(encoded));
+
+		int16_t decoded[2 * 160];
+		size_t decodedCount = 0;
+		codec.Decode(encoded, sizeof(encoded), decoded, sizeof(decoded) / sizeof(decoded[0]), decodedCount);
+
+		float expected[160];
+		speex_bits_read_from(&bits, (char *)encoded, sizeof(encoded));
+		speex_decode(decoder, &bits, expected);
+		for (size_t i = 0; i < decodedCount; i++) {
+			float limited = std::max(-32768.0f, std::min(32767.0f, expected[i]));
+			loudSampleCount += limited != expected[i];
+			wrongSampleCount += fabs(limited - decoded[i]) > 1;
+		}
+	}
+	speex_bits_destroy(&bits);
+	speex_decoder_destroy(decoder);
+	Check(loudSampleCount > 100 && wrongSampleCount == 0, "a loud old microphone: " + std::to_string(loudSampleCount) + " samples are too loud for 16 bits, "
+		+ std::to_string(wrongSampleCount) + " come out wrong");
+}
+
 int main() {
 	StartEngine();
 
@@ -517,6 +550,7 @@ int main() {
 	TestUnreadablePackets();
 	TestSilkWithThreeFrames();
 	TestLimitOfPacketsWithoutSound();
+	TestLoudOldVoice();
 
 	printf(g_failedCount ? "%d FAILED\n" : "all right\n", g_failedCount);
 	return g_failedCount != 0;

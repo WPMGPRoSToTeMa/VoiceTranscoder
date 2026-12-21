@@ -1,4 +1,5 @@
 #include "VoiceCodec_Speex.h"
+#include <algorithm>
 
 #define ARRAYSIZE(p) (sizeof(p)/sizeof(p[0]))
 
@@ -105,7 +106,8 @@ bool VoiceCodec_Speex::Decode(const uint8_t *encodedBytes, size_t encodedBytesCo
 		}
 
 		for (size_t i = 0; i < ARRAYSIZE(rawFrame); i++) {
-			rawSamples[rawSampleCount++] = (int16_t)rawFrame[i];
+			// Speex goes beyond 16 bits for a loud microphone, and the cast alone would turn that into a crackle
+			rawSamples[rawSampleCount++] = (int16_t)std::max(-32768.0f, std::min(32767.0f, rawFrame[i]));
 		}
 
 		encodedBytesCount -= m_encodedBytes;

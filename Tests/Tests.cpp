@@ -338,11 +338,55 @@ static void TestLimit() {
 	Check(heard == 4, "30 seconds of speech sent at once: only the first 4 packets pass, got " + std::to_string(heard));
 }
 
+static void TestPause() {
+	// What Steam sends after a pause: the length of the pause, then the speech that goes on
+	for (int pause : {200, 250, 400, 700, 1000, 2000}) {
+		StartMap(true);
+		SteamTalker steam;
+		Send(TALKER, steam.Next());
+		TestClock::Time() += PACKET_LENGTH + milliseconds(pause);
+
+		int steamHeard = 0, oldHeard = 0;
+		for (int i = 0; i < 50; i++, TestClock::Time() += PACKET_LENGTH) {
+			Send(TALKER, i == 0 ? steam.NextAfterPause(pause) : steam.Next());
+			steamHeard += !Heard(STEAM_LISTENER).empty();
+			oldHeard += !Heard(OLD_LISTENER).empty();
+		}
+		Check(steamHeard == 50 && oldHeard == 50, "after a pause of " + std::to_string(pause) + " ms all 50 packets pass, Steam got "
+			+ std::to_string(steamHeard) + ", old got " + std::to_string(oldHeard));
+	}
+
+	StartMap(true);
+	SteamTalker steam;
+	SteamPacket longPause;
+	longPause.Command(VPC_SETSAMPLERATE, 24000);
+	for (int i = 0; i < 30; i++) {
+		longPause.Command(VPC_VDATA_SILENCE, 0xFFFF);
+	}
+	Send(TALKER, longPause.Voice(VPC_VDATA_OPUS_PLC, steam.Payload()).Close());
+	Check(!Heard(STEAM_LISTENER).empty() && !Heard(OLD_LISTENER).empty() && g_droppedCount == 0, "a pause of 80 seconds is no reason to drop anybody");
+
+	StartMap(true);
+	bool isQuiet = true;
+	for (int i = 0; i < 100; i++) {
+		Send(TALKER, SteamPacket().Command(VPC_SETSAMPLERATE, 24000).Command(VPC_VDATA_SILENCE, 480).Close());
+		isQuiet &= Heard(STEAM_LISTENER).empty() && Heard(OLD_LISTENER).empty();
+	}
+	Check(isQuiet && !g_voiceTranscoderAPI.IsClientSpeaking(TALKER), "packets with nothing but a pause go to nobody and are not speaking");
+	Packet end = SteamPacket().Command(VPC_SETSAMPLERATE, 24000).Voice(VPC_VDATA_OPUS_PLC, {0xFF, 0xFF}).Close();
+	Send(TALKER, end);
+	Check(Heard(STEAM_LISTENER) == end && g_clients[OLD_LISTENER - 1].m_Datagram.cursize == 0 && !g_voiceTranscoderAPI.IsClientSpeaking(TALKER),
+		"the mark for the end of a speech alone: Steam gets it, old gets nothing, it is not speaking");
+	Send(TALKER, steam.Next());
+	Check(!Heard(STEAM_LISTENER).empty() && g_voiceTranscoderAPI.IsClientSpeaking(TALKER), "the speech after them passes");
+}
+
 int main() {
 	StartEngine();
 
 	TestVoiceBetweenBothKinds();
 	TestLimit();
+	TestPause();
 
 	printf(g_failedCount ? "%d FAILED\n" : "all right\n", g_failedCount);
 	return g_failedCount != 0;

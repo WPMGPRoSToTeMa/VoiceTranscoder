@@ -33,7 +33,6 @@ struct clientData_t {
 	Optional<time_point<steady_clock>> NextVoicePacketExpectedTime;
 	VoiceCodec_SILK *NewCodec;
 	VoiceCodec_OPUS_PLC *NewCodec2;
-	Optional<int> SampleRate;
 	VoiceCodec_Speex *OldCodec;
 };
 

@@ -276,7 +276,6 @@ qboolean OnClientConnected(edict_t *pClient, const char *pszName, const char *ps
 	clientData.IsBlocked = false;
 	clientData.NewCodec->ResetState();
 	clientData.NewCodec2->ResetState();
-	clientData.SampleRate = nullptr;
 	clientData.OldCodec->ResetState();
 
 	RETURN_META_VALUE(MRES_IGNORED, META_RESULT_ORIG_RET(bool32_t));
@@ -666,6 +665,8 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 
 	int16_t rawSamples[MAX_DECOMPRESSED_VOICEPACKET_SAMPLES];
 	size_t rawSampleCount;
+	// An old client sends nothing but voice, Steam a list of commands
+	size_t voiceByteCount = pClientData->HasNewCodec ? 0 : receivedBytesCount;
 
 	// Validate new codec packet
 	if (pClientData->HasNewCodec) {
@@ -714,39 +715,19 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 
 			switch (vpc) {
 				case VPC_SETSAMPLERATE: {
-					pClientData->SampleRate = buf.ReadUInt16();
-					//LOG_MESSAGE(PLID, "%s %d", pClient->m_szPlayerName, pClientData->SampleRate);
+					uint16_t sampleRate = buf.ReadUInt16();
 
-					if (*pClientData->SampleRate != NEWCODEC_WANTED_SAMPLERATE && *pClientData->SampleRate != NEWCODEC_WANTED_SAMPLERATE2) {
-						LOG_MESSAGE(PLID, "Voice packet unwanted samplerate (cur = %u, want = %u or %u) from %s", *pClientData->SampleRate, NEWCODEC_WANTED_SAMPLERATE, NEWCODEC_WANTED_SAMPLERATE2, pClient->m_szPlayerName);
-						EngineUTIL::DropClient(pClient, false, "Voice packet unwanted samplerate (cur = %u, want = %u or %u)", *pClientData->SampleRate, NEWCODEC_WANTED_SAMPLERATE, NEWCODEC_WANTED_SAMPLERATE2);
+					if (sampleRate != NEWCODEC_WANTED_SAMPLERATE && sampleRate != NEWCODEC_WANTED_SAMPLERATE2) {
+						LOG_MESSAGE(PLID, "Voice packet unwanted samplerate (cur = %u, want = %u or %u) from %s", sampleRate, NEWCODEC_WANTED_SAMPLERATE, NEWCODEC_WANTED_SAMPLERATE2, pClient->m_szPlayerName);
+						EngineUTIL::DropClient(pClient, false, "Voice packet unwanted samplerate (cur = %u, want = %u or %u)", sampleRate, NEWCODEC_WANTED_SAMPLERATE, NEWCODEC_WANTED_SAMPLERATE2);
 
 						return;
 					}
 				}
 				break;
 				case VPC_VDATA_SILENCE: {
-					size_t silenceSampleCount = buf.ReadUInt16();
-
-					if (!pClientData->SampleRate.HasValue()) {
-						//LOG_MESSAGE(PLID, "Received silence samples when samplerate is not received from %s", pClient->m_szPlayerName);
-						//EngineUTIL::DropClient(pClient, false, "Received silence samples when samplerate is not received");
-
-						break;
-					}
-
-					silenceSampleCount /= (*pClientData->SampleRate / 8000);
-					//LOG_MESSAGE(PLID, "%s S %d", pClient->m_szPlayerName, silenceSampleCount);
-
-					if (silenceSampleCount > ARRAYSIZE(rawSamples) - rawSampleCount) {
-						LOG_MESSAGE(PLID, "Too many silence samples (cur %u, max %u) from %s", rawSampleCount, ARRAYSIZE(rawSamples), pClient->m_szPlayerName);
-						EngineUTIL::DropClient(pClient, false, "Too many silence samples (cur %u, max %u)", rawSampleCount, ARRAYSIZE(rawSamples), steamid.ToUInt64());
-
-						return;
-					}
-
-					memset(&rawSamples[rawSampleCount], 0, silenceSampleCount * sizeof(int16_t));
-					rawSampleCount += silenceSampleCount;
+					// The length of a pause that is already over: the listeners have waited through it as well
+					buf.SkipBytes(sizeof(uint16_t));
 				}
 				break;
 				case VPC_VDATA_SILK: {
@@ -765,6 +746,7 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 
 						rawSampleCount += pClientData->NewCodec->Decode((const uint8_t *)buf.PeekRead(), bytesCount, &rawSamples[rawSampleCount], remainSamples);
 						buf.SkipBytes(bytesCount);
+						voiceByteCount += bytesCount;
 					} else {
 						LOG_MESSAGE(PLID, "Voice packet invalid vdata size (cur = %u, need = %u) from %s", remainBytes, bytesCount, pClient->m_szPlayerName);
 						EngineUTIL::DropClient(pClient, false, "Voice packet invalid vdata size (cur = %u, need = %u)", remainBytes, bytesCount);
@@ -799,6 +781,7 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 						
 						rawSampleCount += decodedSampleCount;
 						buf.SkipBytes(bytesCount);
+						voiceByteCount += bytesCount;
 					} else {
 						LOG_MESSAGE(PLID, "Voice packet invalid vdata size (cur = %u, need = %u) from %s", remainBytes, bytesCount, pClient->m_szPlayerName);
 						EngineUTIL::DropClient(pClient, false, "Voice packet invalid vdata size (cur = %u, need = %u)", remainBytes, bytesCount);
@@ -834,12 +817,10 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 
 	//LOG_CONSOLE(PLID, "%f %d %d", currentMicroSeconds / 1000000.0, receivedBytesCount, rawSampleCount);
 
-	/*if (!rawSampleCount) {
-		LOG_MESSAGE(PLID, "WTF");
-		FILE *pFile = fopen("VoiceTranscoder_VoiceDumpWTF.dat", "wb");
-		fwrite(receivedBytes, sizeof(uint8_t), receivedBytesCount, pFile);
-		fclose(pFile);
-	}*/
+	// A pause alone goes to nobody, there is nothing to hear in it
+	if (voiceByteCount == 0) {
+		return;
+	}
 
 	typedef duration<int64_t, ratio<1, 8000>> sample8k;
 	auto frameTimeLength = sample8k(rawSampleCount);
@@ -857,7 +838,7 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 
 	if (pClientData->VoiceEndTime > now) {
 		*pClientData->VoiceEndTime += frameTimeLength;
-	} else {
+	} else if (rawSampleCount != 0) {
 		pClientData->VoiceEndTime = now + frameTimeLength + SPEAKING_TIMEOUT;
 
 		if (!pClientData->IsSpeaking) {

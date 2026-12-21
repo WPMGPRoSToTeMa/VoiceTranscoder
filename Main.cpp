@@ -264,7 +264,11 @@ qboolean OnClientConnected(edict_t *pClient, const char *pszName, const char *ps
 	clientData.NewCodec->ResetState();
 	clientData.NewCodec2->ResetState();
 	clientData.OldCodec->ResetState();
+	clientData.VoiceFormat = "-";
+	clientData.HeardPacketCount = 0;
 	clientData.SkippedPacketCount = 0;
+	clientData.SkipReason.clear();
+	clientData.LimitedPacketCount = 0;
 
 	RETURN_META_VALUE(MRES_IGNORED, META_RESULT_ORIG_RET(bool32_t));
 }
@@ -533,6 +537,30 @@ void VTC_Path() {
 #endif
 }
 
+// Who talks with which voice, and whose packets nobody hears: counted since the client joined or the map changed
+void VTC_Status() {
+	SERVER_PRINT("slot  userid  client  voice   heard  skipped  limited  name\n");
+
+	for (const auto &client : FullyConnectedClients()) {
+		if (client.m_fFakeClient) {
+			continue;
+		}
+
+		auto clientIndex = EngineUTIL::GetClientIndex(&client);
+		const auto &clientData = g_clientData[clientIndex - 1];
+		auto line = Format("%4u  %6i  %-6s  %-5s  %6u  %7u  %7u  %s", clientIndex, client.m_iUserID, clientData.HasNewCodec ? "steam" : "old", clientData.VoiceFormat,
+			clientData.HeardPacketCount, clientData.SkippedPacketCount, clientData.LimitedPacketCount, client.m_szPlayerName);
+		if (clientData.IsMuted || clientData.IsBlocked) {
+			line += " [muted]";
+		}
+		if (clientData.SkippedPacketCount != 0) {
+			line += " [skipped: " + clientData.SkipReason + "]";
+		}
+
+		SERVER_PRINT((line + "\n").c_str());
+	}
+}
+
 C_DLLEXPORT int Meta_Attach(PLUG_LOADTIME now, META_FUNCTIONS *pFunctionTable, meta_globals_t *pMGlobals, gamedll_funcs_t *pGamedllFuncs) {
 	// Reset
 	memset(pFunctionTable, 0, sizeof(*pFunctionTable));
@@ -563,6 +591,7 @@ C_DLLEXPORT int Meta_Attach(PLUG_LOADTIME now, META_FUNCTIONS *pFunctionTable, m
 	}
 
 	g_engfuncs.pfnAddServerCommand("VTC_Path", &VTC_Path);
+	g_engfuncs.pfnAddServerCommand("VTC_Status", &VTC_Status);
 
 	VTC_InitCvars();
 	VTC_InitAPI();
@@ -644,14 +673,15 @@ static void SkipVoicePacket(client_t *client, time_point<steady_clock> now, size
 	// Decoding took the server its time, although nobody hears the result
 	AddVoiceTime(clientData, now, rawSampleCount);
 
-	if (clientData.SkippedPacketCount++ == 0) {
-		char reason[128];
-		va_list args;
-		va_start(args, reasonFormat);
-		vsnprintf(reason, sizeof(reason), reasonFormat, args);
-		va_end(args);
+	char reason[128];
+	va_list args;
+	va_start(args, reasonFormat);
+	vsnprintf(reason, sizeof(reason), reasonFormat, args);
+	va_end(args);
+	clientData.SkipReason = reason;
 
-		LOG_MESSAGE(PLID, "Skipped a voice packet from %s: %s (logged once per map)", client->m_szPlayerName, reason);
+	if (clientData.SkippedPacketCount++ == 0) {
+		LOG_MESSAGE(PLID, "Skipped a voice packet from %s: %s (logged once per map, see VTC_Status)", client->m_szPlayerName, reason);
 	}
 }
 
@@ -688,6 +718,7 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 	if (pClientData->NextVoicePacketExpectedTime > now) {
 		if (*pClientData->NextVoicePacketExpectedTime - now > milliseconds((int)g_pcvarMaxDelta->value)) {
 			//LOG_MESSAGE(PLID, "Delta is %g", (pClientData->m_nextPacketTimeMicroSeconds - currentMicroSeconds)/1000.0);
+			pClientData->LimitedPacketCount++;
 
 			return;
 		}
@@ -780,6 +811,7 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 					}
 					buf.SkipBytes(bytesCount);
 					voiceByteCount += bytesCount;
+					pClientData->VoiceFormat = isSilk ? "silk" : "opus";
 				}
 				break;
 				default: {
@@ -801,6 +833,8 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 		SkipVoicePacket(pClient, now, rawSampleCount, "unreadable Speex data");
 
 		return;
+	} else {
+		pClientData->VoiceFormat = "speex";
 	}
 
 	//LOG_CONSOLE(PLID, "%f %d %d", currentMicroSeconds / 1000000.0, receivedBytesCount, rawSampleCount);
@@ -835,6 +869,7 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 	if (pClientData->IsMuted) {
 		return;
 	}
+	pClientData->HeardPacketCount++;
 
 	bool needTranscode = false;
 	for (size_t i = 0; i < gpGlobals->maxClients; i++) {

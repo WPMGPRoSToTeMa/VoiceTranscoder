@@ -11,6 +11,7 @@
 #undef max
 #endif
 #include <vector>
+#include <string>
 #include <memory>
 #include <chrono>
 #include <Optional.h>
@@ -34,7 +35,13 @@ struct clientData_t {
 	VoiceCodec_SILK *NewCodec;
 	VoiceCodec_OPUS_PLC *NewCodec2;
 	VoiceCodec_Speex *OldCodec;
+
+	// For VTC_Status
+	const char *VoiceFormat = "-";
+	size_t HeardPacketCount;
 	size_t SkippedPacketCount;
+	std::string SkipReason;
+	size_t LimitedPacketCount;
 };
 
 // TODO: samples16k
@@ -99,3 +106,4 @@ extern void VTC_ExecConfig(void);
 extern void VTC_InitConfig(void);
 extern void VTC_InitCodecs(void);
 extern void VTC_UpdateCodecs();
+extern void VTC_Status();

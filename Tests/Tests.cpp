@@ -573,6 +573,31 @@ static void TestCodecAnnouncement() {
 	Check(message.cursize == sizeof(expected) - 1 && memcmp(data, expected, message.cursize) == 0, "a client that spawns is told voice_speex and the quality 5");
 }
 
+static void TestStatus() {
+	StartMap(true);
+	SteamTalker steam;
+	for (int i = 0; i < 10; i++) {
+		Send(TALKER, steam.Next());
+	}
+	TestClock::Time() += 1s;
+	Send(TALKER, SteamPacket().Command(5, 0).Close());
+	OldTalker old;
+	Send(SECOND_TALKER, old.Next());
+	g_voiceTranscoderAPI.MuteClient(SECOND_TALKER);
+	Send(SECOND_TALKER, old.Next());
+	g_clients[OLD_LISTENER - 1].m_fFakeClient = true;
+
+	g_console.clear();
+	VTC_Status();
+	g_clients[OLD_LISTENER - 1].m_fFakeClient = false;
+	const char expected[] =
+		"slot  userid  client  voice   heard  skipped  limited  name\n"
+		"   1     101  steam   opus        4        1        6  player 1 [skipped: unknown command 5]\n"
+		"   2     102  steam   -           0        0        0  player 2\n"
+		"   4     104  old     speex       1        0        0  player 4 [muted]\n";
+	Check(g_console == expected, "VTC_Status:\n" + g_console);
+}
+
 int main() {
 	StartEngine();
 
@@ -585,6 +610,7 @@ int main() {
 	TestLoudOldVoice();
 	TestTwoOldTalkers();
 	TestCodecAnnouncement();
+	TestStatus();
 
 	printf(g_failedCount ? "%d FAILED\n" : "all right\n", g_failedCount);
 	return g_failedCount != 0;

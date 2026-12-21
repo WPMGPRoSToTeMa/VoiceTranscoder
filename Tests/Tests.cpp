@@ -10,6 +10,7 @@
 #include <CRC32.h>
 #include <SteamID.h>
 #include <opus.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -598,6 +599,28 @@ static void TestStatus() {
 	Check(g_console == expected, "VTC_Status:\n" + g_console);
 }
 
+static void TestSilkRoom() {
+	const int16_t UNTOUCHED = 0x5555;
+	std::vector<int16_t> samples(160 + 480, UNTOUCHED);
+	VoiceCodec_SILK codec(5);
+	for (int sampleRate : {8000, 24000}) {
+		Packet payload = SilkTalker(sampleRate, 1).Payload();
+		size_t sampleCount = 0;
+		bool isDecoded = codec.Decode(payload.data(), payload.size(), samples.data(), 160, sampleCount);
+		bool isUntouched = std::all_of(samples.begin() + 160, samples.end(), [=](int16_t sample) { return sample == UNTOUCHED; });
+		Check(isDecoded && sampleCount == 160 && isUntouched, "SILK of " + std::to_string(sampleRate) + " Hz in a buffer of 160 samples: nothing is written past it");
+	}
+
+	Packet threeFrames = SilkTalker(16000, 3).Payload(), next = SilkTalker(16000, 1).Payload();
+	size_t sampleCount = 0;
+	bool isDecoded = codec.Decode(threeFrames.data(), threeFrames.size(), samples.data(), 320, sampleCount);
+	std::vector<int16_t> afterIt(160), alone(160);
+	size_t afterItCount = 0, aloneCount = 0;
+	codec.Decode(next.data(), next.size(), afterIt.data(), afterIt.size(), afterItCount);
+	VoiceCodec_SILK(5).Decode(next.data(), next.size(), alone.data(), alone.size(), aloneCount);
+	Check(!isDecoded && afterIt == alone, "SILK with three frames and room for two is refused, and the next payload sounds as if it had not been there");
+}
+
 int main() {
 	StartEngine();
 
@@ -611,6 +634,7 @@ int main() {
 	TestTwoOldTalkers();
 	TestCodecAnnouncement();
 	TestStatus();
+	TestSilkRoom();
 
 	printf(g_failedCount ? "%d FAILED\n" : "all right\n", g_failedCount);
 	return g_failedCount != 0;

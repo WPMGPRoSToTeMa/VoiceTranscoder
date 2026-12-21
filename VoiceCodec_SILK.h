@@ -7,6 +7,8 @@ class VoiceCodec_SILK final : public VoiceCodec {
 public:
 	static const size_t MAX_INPUTFRAMES = 5;
 	static const size_t FRAMELENGTHMS = 20;
+	// The library writes a frame of up to 24 kHz before it turns it into the sample rate of the result
+	static const size_t MAX_DECODED_SAMPLES = 24 * FRAMELENGTHMS;
 
 	VoiceCodec_SILK(size_t quality);
 	virtual ~VoiceCodec_SILK() final;

@@ -134,15 +134,16 @@ bool VoiceCodec_SILK::Decode(const uint8_t *encodedBytes, size_t encodedBytesCou
 
 		// A payload may hold several frames, each call decodes one of them
 		do {
-			if (rawSampleCount + m_minSamples > maxRawSamples) {
+			int16_t decoded[MAX_DECODED_SAMPLES], decodedSamples;
+			if (SKP_Silk_SDK_Decode(m_decState, &m_decControl, 0, &encodedBytes[curEncodedBytePos], payloadSize, decoded, &decodedSamples) != SKP_SILK_NO_ERROR
+				|| rawSampleCount + decodedSamples > maxRawSamples) {
+				// The library would go on with the rest of this payload when the next one comes
+				SKP_Silk_SDK_InitDecoder(m_decState);
+
 				return false;
 			}
 
-			int16_t decodedSamples;
-			if (SKP_Silk_SDK_Decode(m_decState, &m_decControl, 0, &encodedBytes[curEncodedBytePos], payloadSize, &rawSamples[rawSampleCount], &decodedSamples) != SKP_SILK_NO_ERROR) {
-				return false;
-			}
-
+			memcpy(&rawSamples[rawSampleCount], decoded, decodedSamples * sizeof(int16_t));
 			rawSampleCount += decodedSamples;
 		} while (m_decControl.moreInternalDecoderFrames != 0);
 

@@ -15,7 +15,7 @@ VoiceCodec_Speex::VoiceCodec_Speex(size_t quality) {
 	m_encodedBytes = ENCODED_FRAMESIZE[quality];
 	speex_encoder_ctl(m_encoder, SPEEX_SET_QUALITY, &quality);
 
-	bool postFilter = true; // Set the perceptual enhancement on
+	int postFilter = 1; // Set the perceptual enhancement on, Speex reads a whole int
 	speex_decoder_ctl(m_decoder, SPEEX_SET_ENH, &postFilter);
 
 	size_t sampleRate = SAMPLERATE;

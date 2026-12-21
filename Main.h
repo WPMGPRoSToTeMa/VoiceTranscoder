@@ -71,6 +71,9 @@ const char VTC_CONFIGNAME[] = "VoiceTranscoder.cfg";
 const size_t NEWCODEC_WANTED_SAMPLERATE = 16000;
 const size_t NEWCODEC_WANTED_SAMPLERATE2 = 24000;
 constexpr auto SPEAKING_TIMEOUT = 200ms;
+// The SteamID in the packets of an old client: this number plus its index. These accounts belong to nobody, and every talker
+// needs his own, because Steam decodes all packets of one SteamID as one voice
+const size_t OLD_CLIENT_ACCOUNT_ID = 0xFFFFFF00;
 
 // Externs
 extern std::vector<playSound_t> g_playSounds;

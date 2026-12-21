@@ -541,6 +541,27 @@ static void TestLoudOldVoice() {
 		+ std::to_string(wrongSampleCount) + " come out wrong");
 }
 
+static uint64_t GetSteamId(const Packet &packet) {
+	uint64_t steamId = 0;
+	if (packet.size() >= sizeof(steamId)) {
+		memcpy(&steamId, packet.data(), sizeof(steamId));
+	}
+	return steamId;
+}
+
+static void TestTwoOldTalkers() {
+	StartMap(false);
+	OldTalker first, second;
+	Send(TALKER, first.Next());
+	uint64_t firstId = GetSteamId(Heard(STEAM_LISTENER));
+	Send(SECOND_TALKER, second.Next());
+	uint64_t secondId = GetSteamId(Heard(STEAM_LISTENER));
+	Check(SteamID(firstId).IsValid() && SteamID(secondId).IsValid() && firstId != secondId, "two old talkers have two SteamIDs for a Steam listener");
+
+	Send(TALKER, first.Next());
+	Check(GetSteamId(Heard(STEAM_LISTENER)) == firstId, "and each keeps his own");
+}
+
 int main() {
 	StartEngine();
 
@@ -551,6 +572,7 @@ int main() {
 	TestSilkWithThreeFrames();
 	TestLimitOfPacketsWithoutSound();
 	TestLoudOldVoice();
+	TestTwoOldTalkers();
 
 	printf(g_failedCount ? "%d FAILED\n" : "all right\n", g_failedCount);
 	return g_failedCount != 0;

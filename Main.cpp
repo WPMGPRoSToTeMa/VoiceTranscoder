@@ -875,8 +875,7 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 			SteamID steamid;
 			steamid.SetUniverse(UNIVERSE_PUBLIC);
 			steamid.SetAccountType(ACCOUNT_TYPE_INDIVIDUAL);
-			// Use different for separate channels
-			steamid.SetAccountId(0xFFFFFFFF); // 0 is invalid, but maximum value valid, TODO: randomize or get non-steam user steamid?
+			steamid.SetAccountId(OLD_CLIENT_ACCOUNT_ID + clientIndex);
 			steamid.SetAccountInstance(STEAMUSER_DESKTOPINSTANCE);
 			*(uint64_t *)recompressed = steamid.ToUInt64();
 			*(uint8_t *)&recompressed[8] = VPC_SETSAMPLERATE;

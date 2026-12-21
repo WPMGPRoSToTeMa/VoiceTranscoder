@@ -34,6 +34,7 @@ struct clientData_t {
 	VoiceCodec_SILK *NewCodec;
 	VoiceCodec_OPUS_PLC *NewCodec2;
 	VoiceCodec_Speex *OldCodec;
+	size_t SkippedPacketCount;
 };
 
 // TODO: samples16k

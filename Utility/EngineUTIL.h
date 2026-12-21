@@ -18,7 +18,8 @@ namespace EngineUTIL {
 	client_t *GetClientByIndex(size_t clientIndex);
 	void DropClient(client_t *client, bool breakConnection, const char *reasonFormat, ...);
 	uint16_t MSG_ReadUInt16();
-	void MSG_ReadBuf(void *pBuf, size_t bufSize);
+	// False when the message ends before that, pBuf is not written then
+	bool MSG_ReadBuf(void *pBuf, size_t bufSize);
 	void MSG_WriteUInt8_UnSafe(sizebuf_t *buf, uintmax_t value);
 	void MSG_WriteUInt16_UnSafe(sizebuf_t *buf, uintmax_t value);
 	void MSG_WriteBuf_UnSafe(sizebuf_t *buf, void *binBuf, size_t byteCount);

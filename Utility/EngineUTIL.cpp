@@ -123,19 +123,20 @@ uint16_t EngineUTIL::MSG_ReadUInt16() {
 	return ret;
 }
 
-void EngineUTIL::MSG_ReadBuf(void *pBuf, size_t bufSize) {
+bool EngineUTIL::MSG_ReadBuf(void *pBuf, size_t bufSize) {
 	if (g_isUsingRehldsAPI) {
-		g_pRehldsAPI->GetFuncs()->MSG_ReadBuf(bufSize, pBuf);
-		return;
+		return g_pRehldsAPI->GetFuncs()->MSG_ReadBuf(bufSize, pBuf) == 1;
 	}
 
 	if (*g_pMsgReadCount + bufSize > g_pNetMessage->cursize) {
 		*g_pMsgBadRead = true;
-		return;
+		return false;
 	}
 
 	memcpy(pBuf, &g_pNetMessage->data[*g_pMsgReadCount], bufSize);
 	*g_pMsgReadCount += bufSize;
+
+	return true;
 }
 
 void EngineUTIL::MSG_WriteUInt8_UnSafe(sizebuf_t *buf, uintmax_t value) {

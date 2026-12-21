@@ -85,27 +85,13 @@ public:
 		opus_decoder_ctl(_opusDecoder, OPUS_RESET_STATE);
 	}
 
-	size_t Decode(const uint8_t *encodedBytes, size_t encodedBytesCount, int16_t *rawSamples, size_t maxRawSamples) {
-		if (encodedBytes == nullptr) {
-			return 0;
-		}
-		if (encodedBytesCount == 0) {
-			return 0;
-		}
-		if (rawSamples == nullptr) {
-			return 0;
-		}
-		if (maxRawSamples == 0) {
-			return 0;
-		}
-
+	// See VoiceCodec::Decode
+	bool Decode(const uint8_t *encodedBytes, size_t encodedBytesCount, int16_t *rawSamples, size_t maxRawSamples, size_t &rawSampleCount) {
 		size_t curEncodedBytePos = 0;
-		size_t decodedRawSamples = 0;
 
 		while (encodedBytesCount >= sizeof(uint16_t) + sizeof(uint16_t)) {
-			// TODO
-			if (decodedRawSamples + 160 > maxRawSamples) {
-				return 0;
+			if (rawSampleCount + 160 > maxRawSamples) {
+				return false;
 			}
 
 			uint16_t payloadSize = *(uint16_t *)&encodedBytes[curEncodedBytePos];
@@ -118,8 +104,8 @@ public:
 			if (payloadSize == 0) {
 				//LOG_MESSAGE(PLID, "Silence frame");
 
-				memset(&rawSamples[decodedRawSamples], 0, 160 * sizeof(uint16_t));
-				decodedRawSamples += 160;
+				memset(&rawSamples[rawSampleCount], 0, 160 * sizeof(uint16_t));
+				rawSampleCount += 160;
 
 				continue;
 			}
@@ -128,27 +114,27 @@ public:
 
 				ResetState();
 
-				return decodedRawSamples;
+				return true;
 			}
 			if (payloadSize > encodedBytesCount) {
-				return 0;
+				return false;
 			}
 			//LOG_MESSAGE(PLID, "Normal frame");
 
-			int16_t decodedSamples = opus_decode(_opusDecoder, &encodedBytes[curEncodedBytePos], payloadSize, &rawSamples[decodedRawSamples], maxRawSamples - decodedRawSamples, 0);
+			int16_t decodedSamples = opus_decode(_opusDecoder, &encodedBytes[curEncodedBytePos], payloadSize, &rawSamples[rawSampleCount], maxRawSamples - rawSampleCount, 0);
 
 			// An error occured during decode process
 			// TODO: possibly we can use `opus_packet_parse` for preventive packet validation
 			if (decodedSamples < 0) {
-				return std::size_t(-1);
+				return false;
 			}
 			
-			decodedRawSamples += decodedSamples;
+			rawSampleCount += decodedSamples;
 			curEncodedBytePos += payloadSize;
 			encodedBytesCount -= payloadSize;
 		}
 
-		return decodedRawSamples;
+		return true;
 	}
 };
 
@@ -277,6 +263,7 @@ qboolean OnClientConnected(edict_t *pClient, const char *pszName, const char *ps
 	clientData.NewCodec->ResetState();
 	clientData.NewCodec2->ResetState();
 	clientData.OldCodec->ResetState();
+	clientData.SkippedPacketCount = 0;
 
 	RETURN_META_VALUE(MRES_IGNORED, META_RESULT_ORIG_RET(bool32_t));
 }
@@ -627,7 +614,35 @@ void HandleNetCommand_Hook(IRehldsHook_HandleNetCommand *chain, IGameClient *cli
 	chain->callNext(client, netcmd);
 }
 
-// TODO: check for spam small packets
+// Every packet counts for at least one frame, or packets that hold next to nothing would have no limit
+static void AddVoiceTime(clientData_t &clientData, time_point<steady_clock> now, size_t rawSampleCount) {
+	auto voiceTime = duration<int64_t, ratio<1, 8000>>(std::max(rawSampleCount, size_t(VoiceCodec_Speex::FRAMESIZE)));
+
+	if (clientData.NextVoicePacketExpectedTime > now) {
+		*clientData.NextVoicePacketExpectedTime += voiceTime;
+	} else {
+		clientData.NextVoicePacketExpectedTime = now + voiceTime;
+	}
+}
+
+// Nobody gets the packet, but its sender stays on the server: a newer Steam may send what this module does not know yet
+static void SkipVoicePacket(client_t *client, time_point<steady_clock> now, size_t rawSampleCount, const char *reasonFormat, ...) {
+	auto &clientData = g_clientData[EngineUTIL::GetClientIndex(client) - 1];
+
+	// Decoding took the server its time, although nobody hears the result
+	AddVoiceTime(clientData, now, rawSampleCount);
+
+	if (clientData.SkippedPacketCount++ == 0) {
+		char reason[128];
+		va_list args;
+		va_start(args, reasonFormat);
+		vsnprintf(reason, sizeof(reason), reasonFormat, args);
+		va_end(args);
+
+		LOG_MESSAGE(PLID, "Skipped a voice packet from %s: %s (logged once per map)", client->m_szPlayerName, reason);
+	}
+}
+
 void SV_ParseVoiceData_Hook(client_t *pClient) {
 	size_t clientIndex = EngineUTIL::GetClientIndex(pClient);
 	clientData_t *pClientData = &g_clientData[clientIndex-1];
@@ -641,7 +656,10 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 	}
 
 	uint8_t receivedBytes[MAX_VOICEPACKET_SIZE];
-	EngineUTIL::MSG_ReadBuf(receivedBytes, receivedBytesCount);
+	if (!EngineUTIL::MSG_ReadBuf(receivedBytes, receivedBytesCount)) {
+		// The message ends before the packet does, the engine reports that itself
+		return;
+	}
 
 	if (pClientData->IsBlocked) {
 		return;
@@ -664,15 +682,14 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 	}
 
 	int16_t rawSamples[MAX_DECOMPRESSED_VOICEPACKET_SAMPLES];
-	size_t rawSampleCount;
+	size_t rawSampleCount = 0;
 	// An old client sends nothing but voice, Steam a list of commands
 	size_t voiceByteCount = pClientData->HasNewCodec ? 0 : receivedBytesCount;
 
 	// Validate new codec packet
 	if (pClientData->HasNewCodec) {
 		if (receivedBytesCount < MIN_VOICEPACKET_SIZE) {
-			LOG_MESSAGE(PLID, "Too small voice packet (real = %u, min = %u) from %s", receivedBytesCount, MIN_VOICEPACKET_SIZE, pClient->m_szPlayerName);
-			EngineUTIL::DropClient(pClient, false, "Too small voice packet (real = %u, min = %u)", receivedBytesCount, MIN_VOICEPACKET_SIZE);
+			SkipVoicePacket(pClient, now, rawSampleCount, "too small, %u bytes", receivedBytesCount);
 
 			return;
 		}
@@ -688,8 +705,7 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 		uint32_t dwRecvdChecksum = buf.ReadUInt32();
 
 		if (checksum.ToUInt32() != dwRecvdChecksum) {
-			LOG_MESSAGE(PLID, "Voice packet checksum validation failed for %s", pClient->m_szPlayerName);
-			EngineUTIL::DropClient(pClient, false, "Voice packet checksum validation failed");
+			SkipVoicePacket(pClient, now, rawSampleCount, "wrong checksum");
 
 			return;
 		}
@@ -703,13 +719,11 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 		// Validate SteamID
 		SteamID steamid(qwSteamID);
 		if (!steamid.IsValid()) {
-			LOG_MESSAGE(PLID, "Invalid steamid (%llu) in voice packet from %s", steamid.ToUInt64(), pClient->m_szPlayerName);
-			EngineUTIL::DropClient(pClient, false, "Invalid steamid (%llu) in voice packet", steamid.ToUInt64());
+			SkipVoicePacket(pClient, now, rawSampleCount, "invalid SteamID %llu", steamid.ToUInt64());
 
 			return;
 		}
 
-		rawSampleCount = 0;
 		while (buf.Size() - buf.TellRead() - sizeof(uint32_t) >= sizeof(uint8_t) + sizeof(uint16_t)) {
 			uint8_t vpc = buf.ReadUInt8();
 
@@ -718,8 +732,7 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 					uint16_t sampleRate = buf.ReadUInt16();
 
 					if (sampleRate != NEWCODEC_WANTED_SAMPLERATE && sampleRate != NEWCODEC_WANTED_SAMPLERATE2) {
-						LOG_MESSAGE(PLID, "Voice packet unwanted samplerate (cur = %u, want = %u or %u) from %s", sampleRate, NEWCODEC_WANTED_SAMPLERATE, NEWCODEC_WANTED_SAMPLERATE2, pClient->m_szPlayerName);
-						EngineUTIL::DropClient(pClient, false, "Voice packet unwanted samplerate (cur = %u, want = %u or %u)", sampleRate, NEWCODEC_WANTED_SAMPLERATE, NEWCODEC_WANTED_SAMPLERATE2);
+						SkipVoicePacket(pClient, now, rawSampleCount, "unknown sample rate %u", sampleRate);
 
 						return;
 					}
@@ -730,73 +743,35 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 					buf.SkipBytes(sizeof(uint16_t));
 				}
 				break;
-				case VPC_VDATA_SILK: {
-					uint16_t bytesCount = buf.ReadUInt16();
-
-					size_t remainBytes = buf.Size() - buf.TellRead() - sizeof(uint32_t);
-					if (remainBytes >= bytesCount) {
-						size_t remainSamples = ARRAYSIZE(rawSamples) - rawSampleCount;
-
-						if (remainSamples == 0) {
-							LOG_MESSAGE(PLID, "Voice packet not enough space for samples from %s", pClient->m_szPlayerName);
-							EngineUTIL::DropClient(pClient, false, "Voice packet not enough space for samples");
-
-							return;
-						}
-
-						rawSampleCount += pClientData->NewCodec->Decode((const uint8_t *)buf.PeekRead(), bytesCount, &rawSamples[rawSampleCount], remainSamples);
-						buf.SkipBytes(bytesCount);
-						voiceByteCount += bytesCount;
-					} else {
-						LOG_MESSAGE(PLID, "Voice packet invalid vdata size (cur = %u, need = %u) from %s", remainBytes, bytesCount, pClient->m_szPlayerName);
-						EngineUTIL::DropClient(pClient, false, "Voice packet invalid vdata size (cur = %u, need = %u)", remainBytes, bytesCount);
-
-						return;
-					}
-				}
-				break;
+				case VPC_VDATA_SILK:
 				case VPC_VDATA_OPUS_PLC: {
+					bool isSilk = vpc == VPC_VDATA_SILK;
 					uint16_t bytesCount = buf.ReadUInt16();
 
 					size_t remainBytes = buf.Size() - buf.TellRead() - sizeof(uint32_t);
-					if (remainBytes >= bytesCount) {
-						size_t remainSamples = ARRAYSIZE(rawSamples) - rawSampleCount;
-
-						if (remainSamples == 0) {
-							LOG_MESSAGE(PLID, "Voice packet not enough space for samples from %s", pClient->m_szPlayerName);
-							EngineUTIL::DropClient(pClient, false, "Voice packet not enough space for samples");
-
-							return;
-						}
-
-						std::size_t decodedSampleCount = pClientData->NewCodec2->Decode((const uint8_t *)buf.PeekRead(), bytesCount, &rawSamples[rawSampleCount], remainSamples);
-						
-						// The bug is still not fixed in mainstream steamclient.dll, so we need to block any further propagation of invalid payloads
-						if (decodedSampleCount == std::size_t(-1)) {
-							LOG_MESSAGE(PLID, "Invalid voice packet from %s", pClient->m_szPlayerName);
-							EngineUTIL::DropClient(pClient, false, "Invalid voice packet");
-
-							return;
-						}
-						
-						rawSampleCount += decodedSampleCount;
-						buf.SkipBytes(bytesCount);
-						voiceByteCount += bytesCount;
-					} else {
-						LOG_MESSAGE(PLID, "Voice packet invalid vdata size (cur = %u, need = %u) from %s", remainBytes, bytesCount, pClient->m_szPlayerName);
-						EngineUTIL::DropClient(pClient, false, "Voice packet invalid vdata size (cur = %u, need = %u)", remainBytes, bytesCount);
+					if (remainBytes < bytesCount) {
+						SkipVoicePacket(pClient, now, rawSampleCount, "voice data cut off, %u of %u bytes", remainBytes, bytesCount);
 
 						return;
 					}
+
+					auto voiceData = (const uint8_t *)buf.PeekRead();
+					bool isDecoded = isSilk
+						? pClientData->NewCodec->Decode(voiceData, bytesCount, rawSamples, ARRAYSIZE(rawSamples), rawSampleCount)
+						: pClientData->NewCodec2->Decode(voiceData, bytesCount, rawSamples, ARRAYSIZE(rawSamples), rawSampleCount);
+
+					// The bug is still not fixed in mainstream steamclient.dll, so we need to block any further propagation of invalid payloads
+					if (!isDecoded) {
+						SkipVoicePacket(pClient, now, rawSampleCount, "unreadable %s data", isSilk ? "SILK" : "Opus");
+
+						return;
+					}
+					buf.SkipBytes(bytesCount);
+					voiceByteCount += bytesCount;
 				}
 				break;
 				default: {
-					LOG_MESSAGE(PLID, "Voice packet unknown command %u from %s", vpc, pClient->m_szPlayerName);
-					EngineUTIL::DropClient(pClient, false, "Voice packet unknown command %u", vpc);
-
-					/*FILE *pFile = fopen("VoiceTranscoder_UnknownDump.dat", "wb");
-					fwrite(receivedBytes, sizeof(uint8_t), receivedBytesCount, pFile);
-					fclose(pFile);*/
+					SkipVoicePacket(pClient, now, rawSampleCount, "unknown command %u", vpc);
 
 					return;
 				}
@@ -806,13 +781,14 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 
 		size_t remainBytes = buf.Size() - buf.TellRead() - sizeof(uint32_t);
 		if (remainBytes) {
-			LOG_MESSAGE(PLID, "Voice packet unknown remain bytes, vpc is %u from %s", buf.PeekUInt8(), pClient->m_szPlayerName);
-			EngineUTIL::DropClient(pClient, false, "Voice packet unknown remain bytes, vpc is %u", buf.PeekUInt8());
+			SkipVoicePacket(pClient, now, rawSampleCount, "%u unknown bytes at the end", remainBytes);
 
 			return;
 		}
-	} else {
-		rawSampleCount = pClientData->OldCodec->Decode((const uint8_t *)receivedBytes, receivedBytesCount, rawSamples, ARRAYSIZE(rawSamples));
+	} else if (!pClientData->OldCodec->Decode(receivedBytes, receivedBytesCount, rawSamples, ARRAYSIZE(rawSamples), rawSampleCount)) {
+		SkipVoicePacket(pClient, now, rawSampleCount, "unreadable Speex data");
+
+		return;
 	}
 
 	//LOG_CONSOLE(PLID, "%f %d %d", currentMicroSeconds / 1000000.0, receivedBytesCount, rawSampleCount);
@@ -830,11 +806,7 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 
 	//LOG_MESSAGE(PLID, "Frame time: %f %f %d %d", currentMicroSeconds / 1000000.0, frameTimeLength / 1000.0, receivedBytesCount, needTranscode);
 
-	if (pClientData->NextVoicePacketExpectedTime > now) {
-		*pClientData->NextVoicePacketExpectedTime += frameTimeLength;
-	} else {
-		pClientData->NextVoicePacketExpectedTime = now + frameTimeLength;
-	}
+	AddVoiceTime(*pClientData, now, rawSampleCount);
 
 	if (pClientData->VoiceEndTime > now) {
 		*pClientData->VoiceEndTime += frameTimeLength;

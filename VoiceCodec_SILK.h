@@ -14,7 +14,7 @@ public:
 	virtual void ChangeQuality(size_t quality) override final;
 	virtual void ResetState() override final;
 	virtual size_t Encode(const int16_t *rawSamples, size_t rawSampleCount, uint8_t *encodedBytes, size_t maxEncodedBytes) override final;
-	virtual size_t Decode(const uint8_t *encodedBytes, size_t encodedBytesCount, int16_t *rawSamples, size_t maxRawSamples) override final;
+	virtual bool Decode(const uint8_t *encodedBytes, size_t encodedBytesCount, int16_t *rawSamples, size_t maxRawSamples, size_t &rawSampleCount) override final;
 
 private:
 	void *m_encState;

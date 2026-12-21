@@ -56,7 +56,7 @@ uint16_t EngineUTIL::MSG_ReadUInt16() {
 	return ReadMessage(&value, sizeof(value)) ? value : 0xFFFF;
 }
 
-void EngineUTIL::MSG_ReadBuf(void *data, size_t size) { ReadMessage(data, size); }
+bool EngineUTIL::MSG_ReadBuf(void *data, size_t size) { return ReadMessage(data, size); }
 
 static void Write(sizebuf_t *message, const void *data, size_t size) {
 	memcpy(message->data + message->cursize, data, size);
@@ -381,12 +381,142 @@ static void TestPause() {
 	Check(!Heard(STEAM_LISTENER).empty() && g_voiceTranscoderAPI.IsClientSpeaking(TALKER), "the speech after them passes");
 }
 
+static void TestUnreadablePackets() {
+	SteamTalker steam;
+	Packet wrongChecksum = steam.Next();
+	wrongChecksum.back() ^= 1;
+	Packet longSilk(2 + 1025);
+	longSilk[0] = 1025 & 0xFF;
+	longSilk[1] = 1025 >> 8;
+	const std::vector<std::pair<const char *, Packet>> packets = {
+		{"voice in a format of a newer Steam", SteamPacket().Command(VPC_SETSAMPLERATE, 24000).Voice(5, steam.Payload()).Close()},
+		{"48000 Hz", SteamPacket().Command(VPC_SETSAMPLERATE, 48000).Voice(VPC_VDATA_OPUS_PLC, steam.Payload()).Close()},
+		{"11025 Hz", SteamPacket().Command(VPC_SETSAMPLERATE, 11025).Voice(VPC_VDATA_OPUS_PLC, steam.Payload()).Close()},
+		{"invalid Opus data", SteamPacket().Command(VPC_SETSAMPLERATE, 24000).Voice(VPC_VDATA_OPUS_PLC, {2, 0, 0, 0, 0x03, 0x00}).Close()},
+		{"an Opus frame longer than the data", SteamPacket().Command(VPC_SETSAMPLERATE, 24000).Voice(VPC_VDATA_OPUS_PLC, {200, 0, 0, 0, 1, 2}).Close()},
+		{"a SILK frame longer than SILK allows", SteamPacket().Command(VPC_SETSAMPLERATE, 16000).Voice(VPC_VDATA_SILK, longSilk).Close()},
+		{"voice data shorter than its size", SteamPacket().Command(VPC_SETSAMPLERATE, 24000).Command(VPC_VDATA_OPUS_PLC, 500).Byte(1).Close()},
+		{"bytes left at the end", SteamPacket().Command(VPC_SETSAMPLERATE, 24000).Voice(VPC_VDATA_OPUS_PLC, steam.Payload()).Byte(0).Byte(0).Close()},
+		{"wrong checksum", wrongChecksum},
+		{"invalid SteamID", SteamPacket(0).Command(VPC_SETSAMPLERATE, 24000).Voice(VPC_VDATA_OPUS_PLC, steam.Payload()).Close()},
+		{"too small", Packet(10)}
+	};
+	for (const auto &packet : packets) {
+		StartMap(true);
+		bool isHeard = false;
+		for (int i = 0; i < 5; i++, TestClock::Time() += PACKET_LENGTH) {
+			Send(TALKER, packet.second);
+			isHeard |= !Heard(STEAM_LISTENER).empty() || !Heard(OLD_LISTENER).empty();
+		}
+		int logLineCount = g_logLineCount;
+		Send(TALKER, steam.Next());
+		bool isNextHeard = !Heard(STEAM_LISTENER).empty() && !Heard(OLD_LISTENER).empty();
+		Check(g_droppedCount == 0 && !isHeard && isNextHeard && logLineCount == 1, std::string(packet.first) + ": nobody gets it, nobody is dropped, one line in the log, the next packet passes ("
+			+ (isHeard ? "heard, " : "") + std::to_string(g_droppedCount) + " dropped, " + std::to_string(logLineCount) + " lines: " + g_lastLogLine + ")");
+	}
+
+	StartMap(false);
+	OldTalker old;
+	Send(TALKER, Packet(40, 0x55));
+	bool isHeard = !Heard(OLD_LISTENER).empty() || !Heard(STEAM_LISTENER).empty();
+	TestClock::Time() += PACKET_LENGTH;
+	Send(TALKER, old.Next());
+	Check(!isHeard && !Heard(OLD_LISTENER).empty() && !Heard(STEAM_LISTENER).empty(), "40 unreadable bytes of an old client: nobody gets them, the next packet passes");
+
+	StartMap(false);
+	Send(TALKER, Packet(SPEEX_FRAME, 0xFF));
+	Check(Heard(OLD_LISTENER).empty() && Heard(STEAM_LISTENER).empty() && g_droppedCount == 0, "a frame that Speex cannot read: nobody gets it");
+
+	StartMap(false);
+	Packet message = {76, 0};
+	message.resize(2 + 38);
+	SendMessage(TALKER, message);
+	Check(g_isBadRead && Heard(OLD_LISTENER).empty() && Heard(STEAM_LISTENER).empty(), "a message shorter than it says: nobody gets anything");
+
+	StartMap(false);
+	for (int i = 0; i < 100; i++) {
+		Send(TALKER, {});
+	}
+	bool isEmptyHeard = !Heard(OLD_LISTENER).empty() || g_clients[OLD_LISTENER - 1].m_Datagram.cursize != 0;
+	Send(TALKER, old.Next());
+	Check(!isEmptyHeard && !Heard(OLD_LISTENER).empty() && g_logLineCount == 0, "empty packets are ignored");
+}
+
+// Speech as SILK, with one or more frames of 20 ms in a payload
+class SilkTalker {
+	std::vector<uint8_t> _encoder;
+	SKP_SILK_SDK_EncControlStruct _settings;
+	std::vector<int16_t> _speech;
+	size_t _position = 0;
+public:
+	SilkTalker(int sampleRate, int frames) : _speech(Speech(sampleRate, 3, 6000)) {
+		int encoderSize;
+		SKP_Silk_SDK_Get_Encoder_Size(&encoderSize);
+		_encoder.resize(encoderSize);
+		SKP_Silk_SDK_InitEncoder(_encoder.data(), &_settings);
+		_settings.API_sampleRate = sampleRate;
+		_settings.maxInternalSampleRate = sampleRate;
+		_settings.packetSize = sampleRate / 50 * frames;
+		_settings.bitRate = 25000;
+		_settings.packetLossPercentage = 0;
+		_settings.complexity = 2;
+		_settings.useInBandFEC = 0;
+		_settings.useDTX = 0;
+	}
+	Packet Payload() {
+		uint8_t encoded[1024];
+		int16_t encodedSize = sizeof(encoded);
+		SKP_Silk_SDK_Encode(_encoder.data(), &_settings, &_speech[_position], _settings.packetSize, encoded, &encodedSize);
+		_position = (_position + _settings.packetSize) % (_speech.size() - _settings.packetSize);
+		Packet payload((uint8_t *)&encodedSize, (uint8_t *)&encodedSize + sizeof(encodedSize));
+		payload.insert(payload.end(), encoded, encoded + encodedSize);
+		return payload;
+	}
+};
+
+static void TestSilkWithThreeFrames() {
+	StartMap(true);
+	SilkTalker silk(16000, 3);
+	bool isUntouched = true, isWhole = true;
+	for (int i = 0; i < 50; i++, TestClock::Time() += PACKET_LENGTH) {
+		Packet packet = SteamPacket().Command(VPC_SETSAMPLERATE, 16000).Voice(VPC_VDATA_SILK, silk.Payload()).Close();
+		Send(TALKER, packet);
+		isUntouched &= Heard(STEAM_LISTENER) == packet;
+		isWhole &= Heard(OLD_LISTENER).size() == 3 * SPEEX_FRAME;
+	}
+	Check(isUntouched && isWhole, "SILK with three frames in one payload: Steam gets it untouched, old gets all three");
+}
+
+static void TestLimitOfPacketsWithoutSound() {
+	// Two seconds of speech and then something unknown: the server has decoded the speech before it sees that
+	SteamTalker steam;
+	const std::vector<std::pair<const char *, Packet>> packets = {
+		{"speech with an unknown command after it", SteamPacket().Command(VPC_SETSAMPLERATE, 24000).Voice(VPC_VDATA_OPUS_PLC, steam.Payload(20)).Command(5, 0).Close()},
+		{"an unknown command alone", SteamPacket().Command(5, 0).Close()},
+		{"the mark for the end of a speech alone", SteamPacket().Command(VPC_SETSAMPLERATE, 24000).Voice(VPC_VDATA_OPUS_PLC, {0xFF, 0xFF}).Close()}
+	};
+	for (const auto &packet : packets) {
+		StartMap(true);
+		for (int i = 0; i < 100; i++) {
+			Send(TALKER, packet.second);
+		}
+		Send(TALKER, steam.Next());
+		bool isHeardAtOnce = !Heard(STEAM_LISTENER).empty();
+		TestClock::Time() += 500ms;
+		Send(TALKER, steam.Next());
+		Check(!isHeardAtOnce && !Heard(STEAM_LISTENER).empty(), std::string("100 times ") + packet.first + ": it counts as time for the limit, the talker is heard again half a second later");
+	}
+}
+
 int main() {
 	StartEngine();
 
 	TestVoiceBetweenBothKinds();
 	TestLimit();
 	TestPause();
+	TestUnreadablePackets();
+	TestSilkWithThreeFrames();
+	TestLimitOfPacketsWithoutSound();
 
 	printf(g_failedCount ? "%d FAILED\n" : "all right\n", g_failedCount);
 	return g_failedCount != 0;

@@ -104,28 +104,12 @@ size_t VoiceCodec_SILK::Encode(const int16_t *rawSamples, size_t rawSampleCount,
 	return encodedBytesCount;
 }
 
-// TODO: add arg for error handling
-size_t VoiceCodec_SILK::Decode(const uint8_t *encodedBytes, size_t encodedBytesCount, int16_t *rawSamples, size_t maxRawSamples) {
-	if (encodedBytes == nullptr) {
-		return 0;
-	}
-	if (encodedBytesCount == 0) {
-		return 0;
-	}
-	if (rawSamples == nullptr) {
-		return 0;
-	}
-	if (maxRawSamples == 0) {
-		return 0;
-	}
-
+bool VoiceCodec_SILK::Decode(const uint8_t *encodedBytes, size_t encodedBytesCount, int16_t *rawSamples, size_t maxRawSamples, size_t &rawSampleCount) {
 	size_t curEncodedBytePos = 0;
-	size_t decodedRawSamples = 0;
 
 	while (encodedBytesCount >= sizeof(uint16_t)) {
-		// TODO
-		if (decodedRawSamples + m_minSamples > maxRawSamples) {
-			return 0;
+		if (rawSampleCount + m_minSamples > maxRawSamples) {
+			return false;
 		}
 
 		uint16_t payloadSize = *(uint16_t *)&encodedBytes[curEncodedBytePos];
@@ -134,32 +118,37 @@ size_t VoiceCodec_SILK::Decode(const uint8_t *encodedBytes, size_t encodedBytesC
 		encodedBytesCount -= sizeof(uint16_t);
 
 		if (payloadSize == 0) {
-			memset(&rawSamples[decodedRawSamples], 0, m_minSamples * sizeof(uint16_t));
-			decodedRawSamples += m_minSamples;
+			memset(&rawSamples[rawSampleCount], 0, m_minSamples * sizeof(uint16_t));
+			rawSampleCount += m_minSamples;
 
 			continue;
 		}
 		if (payloadSize == 0xFFFF) {
 			ResetState();
 
-			return decodedRawSamples;
+			return true;
 		}
 		if (payloadSize > encodedBytesCount) {
-			return 0;
+			return false;
 		}
 
-		int16_t decodedSamples;
-		if (SKP_Silk_SDK_Decode(m_decState, &m_decControl, 0, &encodedBytes[curEncodedBytePos], payloadSize, &rawSamples[decodedRawSamples], &decodedSamples) != SKP_SILK_NO_ERROR) {
-			return 0;
-		}
-		if (m_decControl.moreInternalDecoderFrames != 0) {
-			return 0;
-		}
+		// A payload may hold several frames, each call decodes one of them
+		do {
+			if (rawSampleCount + m_minSamples > maxRawSamples) {
+				return false;
+			}
 
-		decodedRawSamples += decodedSamples;
+			int16_t decodedSamples;
+			if (SKP_Silk_SDK_Decode(m_decState, &m_decControl, 0, &encodedBytes[curEncodedBytePos], payloadSize, &rawSamples[rawSampleCount], &decodedSamples) != SKP_SILK_NO_ERROR) {
+				return false;
+			}
+
+			rawSampleCount += decodedSamples;
+		} while (m_decControl.moreInternalDecoderFrames != 0);
+
 		curEncodedBytePos += payloadSize;
 		encodedBytesCount -= payloadSize;
 	}
 
-	return decodedRawSamples;
+	return true;
 }

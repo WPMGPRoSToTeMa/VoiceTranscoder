@@ -85,45 +85,32 @@ size_t VoiceCodec_Speex::Encode(const int16_t *rawSamples, size_t rawSampleCount
 	return encodedBytesCount;
 }
 
-size_t VoiceCodec_Speex::Decode(const uint8_t *encodedBytes, size_t encodedBytesCount, int16_t *rawSamples, size_t maxRawSamples) {
-	if (encodedBytes == nullptr) {
-		return 0;
-	}
-	if (encodedBytesCount == 0) {
-		return 0;
-	}
-	// TODO: add kick message for this
+bool VoiceCodec_Speex::Decode(const uint8_t *encodedBytes, size_t encodedBytesCount, int16_t *rawSamples, size_t maxRawSamples, size_t &rawSampleCount) {
 	if (encodedBytesCount % m_encodedBytes != 0) {
-		return 0;
-	}
-	if (rawSamples == nullptr) {
-		return 0;
-	}
-	if (maxRawSamples == 0) {
-		return 0;
+		return false;
 	}
 
-	size_t decodedRawSamples = 0;
 	size_t curEncodedBytePos = 0;
 	float rawFrame[FRAMESIZE];
 
 	while (encodedBytesCount != 0) {
-		// TODO: add save? or kick?
-		if (decodedRawSamples + ARRAYSIZE(rawFrame)*sizeof(int16_t) > maxRawSamples) {
-			return 0;
+		if (rawSampleCount + ARRAYSIZE(rawFrame) > maxRawSamples) {
+			return false;
 		}
 
 		// Need speex_bits_reset?
 		speex_bits_read_from(&m_bits, (char *)&encodedBytes[curEncodedBytePos], m_encodedBytes);
-		speex_decode(m_decoder, &m_bits, rawFrame);
+		if (speex_decode(m_decoder, &m_bits, rawFrame) != 0) {
+			return false;
+		}
 
 		for (size_t i = 0; i < ARRAYSIZE(rawFrame); i++) {
-			rawSamples[decodedRawSamples++] = (int16_t)rawFrame[i];
+			rawSamples[rawSampleCount++] = (int16_t)rawFrame[i];
 		}
 
 		encodedBytesCount -= m_encodedBytes;
 		curEncodedBytePos += m_encodedBytes;
 	}
 
-	return decodedRawSamples;
+	return true;
 }

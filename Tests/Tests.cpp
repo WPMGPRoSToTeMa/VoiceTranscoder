@@ -1,0 +1,349 @@
+// Runs the module's own voice code with an imitated engine and a clock that the tests move.
+// Utility/EngineUTIL.cpp, the bridge to the engine, is the only file of the module that is replaced.
+#define NOMINMAX
+#include "../Main.h"
+#include "../API.h"
+#include <extdll.h>
+#include <meta_api.h>
+#include <GoldSrcEngineStructs.h>
+#include <EngineUTIL.h>
+#include <CRC32.h>
+#include <SteamID.h>
+#include <opus.h>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <string>
+
+typedef std::vector<uint8_t> Packet;
+
+extern bool g_fThreadModeEnabled;
+extern cvar_t *g_pcvarVoiceEnable, *g_pcvarMaxDelta, *g_pcvarDefaultCodec, *g_pcvarHltvCodec;
+
+// ==================== the imitated engine ====================
+
+const size_t TALKER = 1, STEAM_LISTENER = 2, OLD_LISTENER = 3, SECOND_TALKER = 4;
+
+static client_t g_clients[MAX_CLIENTS];
+static edict_t g_edicts[MAX_CLIENTS + 1];
+static Packet g_message;
+static size_t g_messagePosition;
+static bool g_isBadRead;
+static int g_droppedCount;
+static int g_logLineCount;
+static std::string g_lastLogLine;
+static std::string g_console;
+static std::vector<const char *> g_command;
+
+void EngineUTIL::Init(Module &engineModule) {}
+bool EngineUTIL::IsReHLDS() { return true; }
+size_t EngineUTIL::GetClientIndex(const client_t *client) { return client - g_clients + 1; }
+client_t *EngineUTIL::GetClientByIndex(size_t clientIndex) { return &g_clients[clientIndex - 1]; }
+void EngineUTIL::DropClient(client_t *client, bool breakConnection, const char *reasonFormat, ...) { g_droppedCount++; }
+
+static bool ReadMessage(void *data, size_t size) {
+	if (g_messagePosition + size > g_message.size()) {
+		g_isBadRead = true;
+		return false;
+	}
+	memcpy(data, &g_message[g_messagePosition], size);
+	g_messagePosition += size;
+	return true;
+}
+
+uint16_t EngineUTIL::MSG_ReadUInt16() {
+	uint16_t value;
+	return ReadMessage(&value, sizeof(value)) ? value : 0xFFFF;
+}
+
+void EngineUTIL::MSG_ReadBuf(void *data, size_t size) { ReadMessage(data, size); }
+
+static void Write(sizebuf_t *message, const void *data, size_t size) {
+	memcpy(message->data + message->cursize, data, size);
+	message->cursize += size;
+}
+
+void EngineUTIL::MSG_WriteUInt8_UnSafe(sizebuf_t *message, uintmax_t value) { Write(message, &value, sizeof(uint8_t)); }
+void EngineUTIL::MSG_WriteUInt16_UnSafe(sizebuf_t *message, uintmax_t value) { Write(message, &value, sizeof(uint16_t)); }
+void EngineUTIL::MSG_WriteBuf_UnSafe(sizebuf_t *message, void *data, size_t size) { Write(message, data, size); }
+size_t EngineUTIL::MSG_GetRemainBytesCount(sizebuf_t *message) { return message->maxsize - message->cursize; }
+
+IRehldsApi *EngineUTIL::GetRehldsAPI() { return nullptr; }
+
+static void LogMessage(plid_t plugin, const char *format, ...) {
+	char line[1024];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+	g_lastLogLine = line;
+	g_logLineCount++;
+}
+
+static void StartEngine() {
+	static globalvars_t globals;
+	static meta_globals_t metaGlobals;
+	static mutil_funcs_t metaUtilFuncs;
+	static int originalResult;
+	static cvar_t voiceEnable = {"sv_voiceenable", "1", 0, 1.0f};
+	static cvar_t maxDelta = {"VTC_MaxDelta", "200", 0, 200.0f};
+	static cvar_t volume = {"VTC_Volume", "1.0", 0, 1.0f};
+	static cvar_t forceSendHltv = {"VTC_ForceSendHLTV", "1", 0, 1.0f};
+	static cvar_t oldCodec = {"VTC_DefaultCodec", "old", 0, 0.0f};
+
+	globals.maxClients = MAX_CLIENTS;
+	gpGlobals = &globals;
+	metaGlobals.orig_ret = &originalResult;
+	gpMetaGlobals = &metaGlobals;
+
+	metaUtilFuncs.pfnLogMessage = &LogMessage;
+	gpMetaUtilFuncs = &metaUtilFuncs;
+
+	g_engfuncs.pfnCVarGetFloat = [](const char *name) { return 5.0f; };
+	g_engfuncs.pfnCmd_Argv = [](int index) { return size_t(index) < g_command.size() ? g_command[index] : ""; };
+	g_engfuncs.pfnIndexOfEdict = [](const edict_t *entity) { return int(entity - g_edicts); };
+	g_engfuncs.pfnSzFromIndex = [](int offset) { return "player"; };
+	g_engfuncs.pfnGetPlayerAuthId = [](edict_t *client) { return "STEAM_0:0:1"; };
+	g_engfuncs.pfnServerPrint = [](const char *text) { g_console += text; };
+
+	g_pcvarVoiceEnable = &voiceEnable;
+	g_pcvarMaxDelta = &maxDelta;
+	g_pcvarVolumeOldToNew = g_pcvarVolumeNewToOld = &volume;
+	g_pcvarForceSendHLTV = &forceSendHltv;
+	g_pcvarDefaultCodec = g_pcvarHltvCodec = &oldCodec;
+
+	VTC_InitCodecs();
+}
+
+// ==================== players ====================
+
+static void Command(size_t clientIndex, const char *command) {
+	g_command = {command};
+	OnClientCommandReceiving(&g_edicts[clientIndex]);
+}
+
+static void Join(size_t clientIndex, bool isSteam) {
+	client_t &client = g_clients[clientIndex - 1];
+	client.m_fActive = client.m_fSpawned = client.m_fZombie = client.m_fConnected = true;
+	client.m_Datagram.data = (byte *)client.m_szDatagramBuffer;
+	client.m_Datagram.maxsize = sizeof(client.m_szDatagramBuffer);
+	client.m_bsVoiceStreams[0] = 0xFFFFFFFF;
+	client.m_iUserID = 100 + clientIndex;
+	snprintf(client.m_szPlayerName, sizeof(client.m_szPlayerName), "player %u", unsigned(clientIndex));
+
+	char rejectReason[128];
+	OnClientConnected(&g_edicts[clientIndex], client.m_szPlayerName, "", rejectReason);
+
+	// A client with Steam voice does not know vgui_runscript and hands it back to the server
+	Command(clientIndex, "VTC_CheckStart");
+	if (isSteam) {
+		Command(clientIndex, "vgui_runscript");
+	}
+	Command(clientIndex, "VTC_CheckEnd");
+}
+
+static void StartMap(bool isTalkerSteam) {
+	for (auto &client : g_clients) {
+		client.m_fZombie = false;
+	}
+	Join(TALKER, isTalkerSteam);
+	Join(STEAM_LISTENER, true);
+	Join(OLD_LISTENER, false);
+	Join(SECOND_TALKER, false);
+	g_droppedCount = 0;
+	g_logLineCount = 0;
+	TestClock::Time() += 10s;
+}
+
+static void SendMessage(size_t clientIndex, const Packet &message) {
+	g_message = message;
+	g_messagePosition = 0;
+	g_isBadRead = false;
+	for (auto &client : g_clients) {
+		client.m_Datagram.cursize = 0;
+	}
+	SV_ParseVoiceData_Hook(&g_clients[clientIndex - 1]);
+}
+
+static void Send(size_t clientIndex, const Packet &packet) {
+	uint16_t size = uint16_t(packet.size());
+	Packet message((uint8_t *)&size, (uint8_t *)&size + sizeof(size));
+	message.insert(message.end(), packet.begin(), packet.end());
+	SendMessage(clientIndex, message);
+}
+
+// The voice that one client got from the last packet
+static Packet Heard(size_t clientIndex) {
+	const sizebuf_t &datagram = g_clients[clientIndex - 1].m_Datagram;
+	if (datagram.cursize < 4 || datagram.data[0] != SVC_VOICEDATA) {
+		return {};
+	}
+	return Packet(datagram.data + 4, datagram.data + datagram.cursize);
+}
+
+// ==================== talkers ====================
+
+// Syllables with a gliding pitch: enough like a voice for the codecs
+static std::vector<int16_t> Speech(size_t sampleRate, double seconds, double loudness) {
+	std::vector<int16_t> samples(size_t(sampleRate * seconds));
+	double phase = 0;
+	for (size_t i = 0; i < samples.size(); i++) {
+		double time = double(i) / sampleRate;
+		double pitch = 130 + 30 * sin(time * 2.1);
+		phase += 2 * M_PI * pitch / sampleRate;
+		double sound = 0;
+		for (int harmonic = 1; harmonic <= 20; harmonic++) {
+			sound += sin(phase * harmonic) / (1 + fabs(harmonic * pitch - 600) / 300);
+		}
+		double syllable = 0.55 + 0.45 * sin(time * 2 * M_PI * 3.5);
+		samples[i] = int16_t(std::max(-32768.0, std::min(32767.0, sound * syllable * loudness)));
+	}
+	return samples;
+}
+
+// Steam's voice packet: SteamID, commands, checksum
+class SteamPacket {
+	Packet _bytes;
+
+	void Append(const void *data, size_t size) {
+		_bytes.insert(_bytes.end(), (const uint8_t *)data, (const uint8_t *)data + size);
+	}
+public:
+	SteamPacket(uint64_t steamId = 0x0110000100000010) {
+		Append(&steamId, sizeof(steamId));
+	}
+	SteamPacket &Command(uint8_t command, uint16_t argument) {
+		Append(&command, sizeof(command));
+		Append(&argument, sizeof(argument));
+		return *this;
+	}
+	SteamPacket &Voice(uint8_t command, const Packet &payload) {
+		Command(command, uint16_t(payload.size()));
+		Append(payload.data(), payload.size());
+		return *this;
+	}
+	SteamPacket &Byte(uint8_t value) {
+		Append(&value, sizeof(value));
+		return *this;
+	}
+	Packet Close() {
+		CRC32 checksum;
+		checksum.Init();
+		checksum.Update(_bytes.data(), _bytes.size());
+		checksum.Final();
+		uint32_t value = checksum.ToUInt32();
+		Append(&value, sizeof(value));
+		return _bytes;
+	}
+};
+
+class SteamTalker {
+	static const size_t FRAME = 480;
+
+	OpusEncoder *_encoder;
+	std::vector<int16_t> _speech = Speech(24000, 10, 6000);
+	size_t _position = 0;
+	uint16_t _sequence = 0;
+public:
+	SteamTalker() {
+		int error;
+		_encoder = opus_encoder_create(24000, 1, OPUS_APPLICATION_VOIP, &error);
+	}
+	~SteamTalker() {
+		opus_encoder_destroy(_encoder);
+	}
+	Packet Payload(size_t frames = 3) {
+		Packet payload;
+		for (size_t i = 0; i < frames; i++) {
+			uint8_t encoded[1024];
+			uint16_t header[2];
+			header[0] = uint16_t(opus_encode(_encoder, &_speech[_position], FRAME, encoded, sizeof(encoded)));
+			header[1] = _sequence++;
+			payload.insert(payload.end(), (uint8_t *)header, (uint8_t *)header + sizeof(header));
+			payload.insert(payload.end(), encoded, encoded + header[0]);
+			_position = (_position + FRAME) % (_speech.size() - FRAME);
+		}
+		return payload;
+	}
+	Packet Next() {
+		return SteamPacket().Command(VPC_SETSAMPLERATE, 24000).Voice(VPC_VDATA_OPUS_PLC, Payload()).Close();
+	}
+	// The pause is told in samples, in front of the speech that follows it
+	Packet NextAfterPause(int milliseconds) {
+		return SteamPacket().Command(VPC_SETSAMPLERATE, 24000).Command(VPC_VDATA_SILENCE, uint16_t(milliseconds * 24))
+			.Voice(VPC_VDATA_OPUS_PLC, Payload()).Close();
+	}
+};
+
+class OldTalker {
+	VoiceCodec_Speex _codec{5};
+	std::vector<int16_t> _speech = Speech(8000, 10, 6000);
+	size_t _position = 0;
+public:
+	Packet Next() {
+		Packet packet(1024);
+		packet.resize(_codec.Encode(&_speech[_position], 480, packet.data(), packet.size()));
+		_position = (_position + 480) % (_speech.size() - 480);
+		return packet;
+	}
+};
+
+const auto PACKET_LENGTH = 60ms;
+const size_t SPEEX_FRAME = 38;
+
+// ==================== tests ====================
+
+static int g_failedCount;
+
+static void Check(bool isRight, const std::string &what) {
+	printf("%s  %s\n", isRight ? "ok    " : "FAILED", what.c_str());
+	g_failedCount += !isRight;
+}
+
+static void TestVoiceBetweenBothKinds() {
+	StartMap(true);
+	SteamTalker steam;
+	bool isUntouched = true, isSpeex = true;
+	for (int i = 0; i < 50; i++, TestClock::Time() += PACKET_LENGTH) {
+		Packet packet = steam.Next();
+		Send(TALKER, packet);
+		isUntouched &= Heard(STEAM_LISTENER) == packet;
+		isSpeex &= Heard(OLD_LISTENER).size() == 3 * SPEEX_FRAME;
+	}
+	Check(isUntouched, "a Steam listener gets the packet of a Steam talker byte for byte");
+	Check(isSpeex, "an old listener gets the same speech as Speex");
+
+	StartMap(false);
+	OldTalker old;
+	isUntouched = true;
+	bool isSteam = true;
+	for (int i = 0; i < 50; i++, TestClock::Time() += PACKET_LENGTH) {
+		Packet packet = old.Next();
+		Send(TALKER, packet);
+		isUntouched &= Heard(OLD_LISTENER) == packet;
+		isSteam &= Heard(STEAM_LISTENER).size() > 18 && Heard(STEAM_LISTENER)[11] == VPC_VDATA_SILK;
+	}
+	Check(isUntouched, "an old listener gets the packet of an old talker byte for byte");
+	Check(isSteam, "a Steam listener gets the same speech as a Steam packet");
+}
+
+static void TestLimit() {
+	StartMap(true);
+	SteamTalker steam;
+	int heard = 0;
+	for (int i = 0; i < 500; i++) {
+		Send(TALKER, steam.Next());
+		heard += !Heard(STEAM_LISTENER).empty();
+	}
+	Check(heard == 4, "30 seconds of speech sent at once: only the first 4 packets pass, got " + std::to_string(heard));
+}
+
+int main() {
+	StartEngine();
+
+	TestVoiceBetweenBothKinds();
+	TestLimit();
+
+	printf(g_failedCount ? "%d FAILED\n" : "all right\n", g_failedCount);
+	return g_failedCount != 0;
+}

@@ -1,0 +1,65 @@
+# Every push to master builds the module for Linux and runs its tests. A version that has no release yet is
+# published, with its section of CHANGELOG.md as the notes; a published release is never changed.
+#
+# So a new release takes two edits: VOICETRANSCODER_VERSION in VoiceTranscoderAPI.h and a section in CHANGELOG.md.
+name: Build and release
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build, test and pack
+        run: docker run --rm -v "$PWD:/src" debian:10-slim bash /src/build-release.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: build
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+
+      - name: Publish the version if it has no release yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(cat release/version)
+          isDraft=$(gh release view "$version" --json isDraft --jq .isDraft 2> /dev/null || true)
+          if [ "$isDraft" = false ]; then
+            echo "$version is already released"
+            exit 0
+          fi
+          if [ "$isDraft" = true ]; then
+            # An earlier run broke off while it was uploading the files
+            gh release delete "$version" --yes
+          fi
+          awk -v title="## $version" '$0 == title { found = 1; next } /^## / { found = 0 } found' CHANGELOG.md > notes.md
+          gh release create "$version" --target "$GITHUB_SHA" --latest --title "VoiceTranscoder $version" \
+            --notes-file notes.md release/*.zip release/SHA256SUMS

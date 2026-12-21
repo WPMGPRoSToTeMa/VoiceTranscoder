@@ -1,0 +1,3 @@
+# The build reads these in Linux, also when they are checked out on Windows
+*.sh text eol=lf
+CHANGELOG.md text eol=lf

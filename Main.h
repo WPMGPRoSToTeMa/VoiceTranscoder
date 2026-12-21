@@ -85,6 +85,7 @@ const size_t OLD_CLIENT_ACCOUNT_ID = 0xFFFFFF00;
 // Externs
 extern std::vector<playSound_t> g_playSounds;
 extern clientData_t g_clientData[MAX_CLIENTS];
+extern size_t g_oldVoiceQuality;
 
 extern cvar_t *g_pcvarForceSendHLTV;
 extern cvar_t *g_pcvarVolumeOldToNew;

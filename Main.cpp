@@ -43,6 +43,7 @@ FunctionHook_Beginning g_hookSvParseVoiceData;
 // An engine that announces no codec and gives no hook for it: the signon messages have to
 bool g_isCodecInSignon;
 
+// Old clients are told the quality when they spawn and cannot follow a change, so it stays the same for a whole map
 size_t g_oldVoiceQuality;
 
 // Cvars
@@ -65,6 +66,7 @@ cvar_t *g_pcvarForceSendHLTV;
 cvar_t g_cvarAPI = {"VTC_API", "0", FCVAR_EXTDLL | FCVAR_PROTECTED, 0, nullptr};
 cvar_t *g_pcvarAPI;
 cvar_t g_cvarVoiceQuality = {"sv_voicequality", "5", FCVAR_EXTDLL, 0, nullptr};
+cvar_t *g_pcvarVoiceQuality;
 cvar_t *g_pcvarVoiceEnable;
 
 // Engine API
@@ -314,7 +316,7 @@ void OnServerActivated(edict_t *pEdictList, int nEdictCount, int nClientMax) {
 	if (g_isCodecInSignon) {
 		MESSAGE_BEGIN(MSG_INIT, SVC_VOICEINIT);
 		WRITE_STRING("voice_speex");
-		WRITE_BYTE((size_t)CVAR_GET_FLOAT("sv_voicequality"));
+		WRITE_BYTE(g_oldVoiceQuality);
 		MESSAGE_END();
 	}
 
@@ -359,16 +361,9 @@ auto FullyConnectedClients() {
 }
 
 void OnFrameStarted() {
-	if ((size_t)CVAR_GET_FLOAT("sv_voicequality") != g_oldVoiceQuality) {
-		VTC_UpdateCodecs();
-
-		// TODO: this is very bad
-		if (g_isCodecInSignon) {
-			MESSAGE_BEGIN(MSG_INIT, SVC_VOICEINIT);
-			WRITE_STRING("voice_speex");
-			WRITE_BYTE(g_oldVoiceQuality);
-			MESSAGE_END();
-		}
+	// The cvar shows what is in use, and an engine that announces the codec itself tells the clients what stands there
+	if (g_pcvarVoiceQuality->value != g_oldVoiceQuality) {
+		CVAR_SET_FLOAT(g_cvarVoiceQuality.name, g_oldVoiceQuality);
 	}
 
 	if (g_fThreadModeEnabled) {
@@ -991,8 +986,13 @@ void SV_ParseVoiceData_Hook(client_t *pClient) {
 	}
 }
 
+static size_t GetVoiceQuality() {
+	// There are five, any other value would read past the tables of the codec
+	return size_t(std::max(1.0f, std::min(5.0f, g_pcvarVoiceQuality->value)));
+}
+
 void VTC_InitCodecs(void) {
-	g_oldVoiceQuality = (size_t)CVAR_GET_FLOAT("sv_voicequality");
+	g_oldVoiceQuality = GetVoiceQuality();
 
 	for (size_t i = 0; i < MAX_CLIENTS; i++) {
 		g_clientData[i].OldCodec = new VoiceCodec_Speex(g_oldVoiceQuality);
@@ -1002,7 +1002,7 @@ void VTC_InitCodecs(void) {
 }
 
 void VTC_UpdateCodecs() {
-	g_oldVoiceQuality = (size_t)CVAR_GET_FLOAT("sv_voicequality");
+	g_oldVoiceQuality = GetVoiceQuality();
 
 	for (size_t i = 0; i < MAX_CLIENTS; i++) {
 		g_clientData[i].OldCodec->ChangeQuality(g_oldVoiceQuality);
@@ -1038,6 +1038,7 @@ void VTC_InitCvars(void) {
 
 		g_isCodecInSignon = !EngineUTIL::IsReHLDS();
 	}
+	g_pcvarVoiceQuality = CVAR_GET_POINTER(g_cvarVoiceQuality.name);
 }
 
 void VTC_InitAPI() {

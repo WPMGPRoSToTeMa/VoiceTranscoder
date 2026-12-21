@@ -19,7 +19,7 @@
 typedef std::vector<uint8_t> Packet;
 
 extern bool g_fThreadModeEnabled;
-extern cvar_t *g_pcvarVoiceEnable, *g_pcvarMaxDelta, *g_pcvarDefaultCodec, *g_pcvarHltvCodec;
+extern cvar_t *g_pcvarVoiceEnable, *g_pcvarVoiceQuality, *g_pcvarMaxDelta, *g_pcvarDefaultCodec, *g_pcvarHltvCodec;
 
 // ==================== the imitated engine ====================
 
@@ -87,6 +87,7 @@ static void StartEngine() {
 	static mutil_funcs_t metaUtilFuncs;
 	static int originalResult;
 	static cvar_t voiceEnable = {"sv_voiceenable", "1", 0, 1.0f};
+	static cvar_t voiceQuality = {"sv_voicequality", "5", 0, 5.0f};
 	static cvar_t maxDelta = {"VTC_MaxDelta", "200", 0, 200.0f};
 	static cvar_t volume = {"VTC_Volume", "1.0", 0, 1.0f};
 	static cvar_t forceSendHltv = {"VTC_ForceSendHLTV", "1", 0, 1.0f};
@@ -100,7 +101,6 @@ static void StartEngine() {
 	metaUtilFuncs.pfnLogMessage = &LogMessage;
 	gpMetaUtilFuncs = &metaUtilFuncs;
 
-	g_engfuncs.pfnCVarGetFloat = [](const char *name) { return 5.0f; };
 	g_engfuncs.pfnCmd_Argv = [](int index) { return size_t(index) < g_command.size() ? g_command[index] : ""; };
 	g_engfuncs.pfnIndexOfEdict = [](const edict_t *entity) { return int(entity - g_edicts); };
 	g_engfuncs.pfnSzFromIndex = [](int offset) { return "player"; };
@@ -108,6 +108,7 @@ static void StartEngine() {
 	g_engfuncs.pfnServerPrint = [](const char *text) { g_console += text; };
 
 	g_pcvarVoiceEnable = &voiceEnable;
+	g_pcvarVoiceQuality = &voiceQuality;
 	g_pcvarMaxDelta = &maxDelta;
 	g_pcvarVolumeOldToNew = g_pcvarVolumeNewToOld = &volume;
 	g_pcvarForceSendHLTV = &forceSendHltv;
@@ -621,6 +622,52 @@ static void TestSilkRoom() {
 	Check(!isDecoded && afterIt == alone, "SILK with three frames and room for two is refused, and the next payload sounds as if it had not been there");
 }
 
+// The value in VoiceTranscoder.cfg, which runs at the start of every map
+static float g_voiceQualityInConfig;
+
+static uint8_t GetAnnouncedQuality() {
+	byte data[64];
+	sizebuf_t message = {};
+	message.data = data;
+	message.maxsize = sizeof(data);
+	SV_WriteVoiceCodec_Hook(nullptr, &message);
+	return data[message.cursize - 1];
+}
+
+static bool IsOldVoiceHeard(size_t quality) {
+	VoiceCodec_Speex codec(quality);
+	Packet packet(1024);
+	packet.resize(codec.Encode(Speech(8000, 1, 6000).data(), 480, packet.data(), packet.size()));
+	Send(TALKER, packet);
+	return Heard(OLD_LISTENER) == packet && !Heard(STEAM_LISTENER).empty();
+}
+
+static void TestVoiceQuality() {
+	g_engfuncs.pfnCVarSetFloat = [](const char *name, float value) { g_pcvarVoiceQuality->value = value; };
+	g_engfuncs.pfnServerCommand = [](char *command) {};
+	g_engfuncs.pfnServerExecute = []() { g_pcvarVoiceQuality->value = g_voiceQualityInConfig; };
+	g_engfuncs.pfnMessageBegin = [](int destination, int type, const float *origin, edict_t *receiver) {};
+	g_engfuncs.pfnWriteString = [](const char *text) {};
+	g_engfuncs.pfnMessageEnd = []() {};
+
+	StartMap(false);
+	g_pcvarVoiceQuality->value = 3;
+	OnFrameStarted();
+	Check(g_pcvarVoiceQuality->value == 5 && GetAnnouncedQuality() == 5 && IsOldVoiceHeard(5),
+		"sv_voicequality 3 typed during a map: it goes back to the 5 that everybody was told");
+
+	const std::vector<std::pair<float, size_t>> qualities = {{3, 3}, {1, 1}, {0, 1}, {-7, 1}, {6, 5}, {9, 5}, {1000, 5}, {5, 5}};
+	for (const auto &quality : qualities) {
+		g_voiceQualityInConfig = quality.first;
+		OnServerActivated(g_edicts, MAX_CLIENTS + 1, MAX_CLIENTS);
+		OnFrameStarted();
+		StartMap(false);
+		Check(g_pcvarVoiceQuality->value == quality.second && GetAnnouncedQuality() == quality.second && IsOldVoiceHeard(quality.second),
+			"a map with sv_voicequality " + std::to_string(int(quality.first)) + " in VoiceTranscoder.cfg: the clients are told "
+			+ std::to_string(quality.second) + " and hear each other");
+	}
+}
+
 int main() {
 	StartEngine();
 
@@ -635,6 +682,7 @@ int main() {
 	TestCodecAnnouncement();
 	TestStatus();
 	TestSilkRoom();
+	TestVoiceQuality();
 
 	printf(g_failedCount ? "%d FAILED\n" : "all right\n", g_failedCount);
 	return g_failedCount != 0;

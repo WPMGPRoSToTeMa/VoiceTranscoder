@@ -144,7 +144,7 @@ void VoiceTranscoderAPI::PlaySound(size_t receiverClientIndex, const char *sound
 	playSound.currentSample = 0;
 	playSound.PlayedNewEncodedSampleCount = 0;
 	playSound.NewEncodedDataSendTime = (playSound.OldEncodedDataSendTime = steady_clock::now());
-	playSound.oldCodec = std::make_unique<VoiceCodec_Speex>(CVAR_GET_FLOAT("sv_voicequality"));
+	playSound.oldCodec = std::make_unique<VoiceCodec_Speex>(g_oldVoiceQuality);
 	playSound.newCodec = std::make_unique<VoiceCodec_SILK>(10);
 
 	{

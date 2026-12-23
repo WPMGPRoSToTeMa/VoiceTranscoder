@@ -11,6 +11,7 @@
 #undef max
 #endif
 #include <vector>
+#include <string>
 #include <memory>
 #include <chrono>
 #include <Optional.h>
@@ -33,8 +34,14 @@ struct clientData_t {
 	Optional<time_point<steady_clock>> NextVoicePacketExpectedTime;
 	VoiceCodec_SILK *NewCodec;
 	VoiceCodec_OPUS_PLC *NewCodec2;
-	Optional<int> SampleRate;
 	VoiceCodec_Speex *OldCodec;
+
+	// For VTC_Status
+	const char *VoiceFormat = "-";
+	size_t HeardPacketCount;
+	size_t SkippedPacketCount;
+	std::string SkipReason;
+	size_t LimitedPacketCount;
 };
 
 // TODO: samples16k
@@ -71,10 +78,14 @@ const char VTC_CONFIGNAME[] = "VoiceTranscoder.cfg";
 const size_t NEWCODEC_WANTED_SAMPLERATE = 16000;
 const size_t NEWCODEC_WANTED_SAMPLERATE2 = 24000;
 constexpr auto SPEAKING_TIMEOUT = 200ms;
+// The SteamID in the packets of an old client: this number plus its index. These accounts belong to nobody, and every talker
+// needs his own, because Steam decodes all packets of one SteamID as one voice
+const size_t OLD_CLIENT_ACCOUNT_ID = 0xFFFFFF00;
 
 // Externs
 extern std::vector<playSound_t> g_playSounds;
 extern clientData_t g_clientData[MAX_CLIENTS];
+extern size_t g_oldVoiceQuality;
 
 extern cvar_t *g_pcvarForceSendHLTV;
 extern cvar_t *g_pcvarVolumeOldToNew;
@@ -88,6 +99,7 @@ extern void OnFrameStarted();
 
 extern void SV_ParseVoiceData_Hook(client_t *client);
 extern void HandleNetCommand_Hook(IRehldsHook_HandleNetCommand *chain, IGameClient *client, uint8_t netcmd);
+extern void SV_WriteVoiceCodec_Hook(IRehldsHook_SV_WriteVoiceCodec *chain, sizebuf_t *message);
 
 extern void VTC_InitCvars(void);
 extern void VTC_InitAPI(void);
@@ -95,3 +107,4 @@ extern void VTC_ExecConfig(void);
 extern void VTC_InitConfig(void);
 extern void VTC_InitCodecs(void);
 extern void VTC_UpdateCodecs();
+extern void VTC_Status();

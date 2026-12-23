@@ -83,7 +83,7 @@ void VTC_ThreadHandler(void) {
 			SteamID steamid;
 			steamid.SetUniverse(UNIVERSE_PUBLIC);
 			steamid.SetAccountType(ACCOUNT_TYPE_INDIVIDUAL);
-			steamid.SetAccountId(0xFFFFFFFF); // 0 is invalid, but maximum value valid, TODO: randomize or get non-steam user steamid?
+			steamid.SetAccountId(OLD_CLIENT_ACCOUNT_ID + pVoiceBuf->m_nPlayerIndex);
 			steamid.SetAccountInstance(STEAMUSER_DESKTOPINSTANCE);
 			*(uint64_t *)pVoiceBuf->m_pOutBuf = steamid.ToUInt64();
 			*(uint8_t *)&pVoiceBuf->m_pOutBuf[8] = VPC_SETSAMPLERATE;

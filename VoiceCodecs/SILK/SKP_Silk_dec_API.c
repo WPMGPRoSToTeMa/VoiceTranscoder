@@ -146,7 +146,8 @@ SKP_int SKP_Silk_SDK_Decode(
 
         /* (Re-)initialize resampler state when switching internal sampling frequency */
         if( prev_fs_kHz != psDec->fs_kHz || psDec->prev_API_sampleRate != decControl->API_sampleRate ) {
-            ret = SKP_Silk_resampler_init( &psDec->resampler_state, SKP_SMULBB( psDec->fs_kHz, 1000 ), decControl->API_sampleRate );
+            /* "ret =" would hide an unreadable payload that is the first one after a reset */
+            ret += SKP_Silk_resampler_init( &psDec->resampler_state, SKP_SMULBB( psDec->fs_kHz, 1000 ), decControl->API_sampleRate );
         }
 
         /* Resample the output to API_sampleRate */

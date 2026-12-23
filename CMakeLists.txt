@@ -28,7 +28,7 @@ add_subdirectory(VoiceCodecs/Opus)
 add_subdirectory(VoiceCodecs/SILK)
 add_subdirectory(VoiceCodecs/Speex)
 
-add_library(${PROJECT_NAME} MODULE
+set(SOURCES
     API.h API.cpp
     Main.h Main.cpp
     ThreadMode.h ThreadMode.cpp
@@ -61,7 +61,9 @@ add_library(${PROJECT_NAME} MODULE
     Utility/UtilTypes.h
 )
 
-target_include_directories(${PROJECT_NAME} PRIVATE
+add_library(${PROJECT_NAME} MODULE ${SOURCES})
+
+set(INCLUDE_DIRECTORIES
     hlsdk/common
     hlsdk/dlls
     hlsdk/engine
@@ -73,6 +75,8 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     MultiThreading
     Utility
 )
+
+target_include_directories(${PROJECT_NAME} PRIVATE ${INCLUDE_DIRECTORIES})
 
 if(MSVC)
     target_compile_definitions(${PROJECT_NAME} PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -102,4 +106,15 @@ if(NOT MSVC)
 
         Threads::Threads -ldl
     )
+endif()
+
+# The tests run the module's own voice code with an imitated engine:
+# cmake --build build --target Tests && build/Tests
+if(NOT MSVC)
+    set(TEST_SOURCES ${SOURCES})
+    list(REMOVE_ITEM TEST_SOURCES Utility/EngineUTIL.cpp)
+    add_executable(Tests EXCLUDE_FROM_ALL Tests/TestClock.h Tests/Tests.cpp ${TEST_SOURCES})
+    target_include_directories(Tests PRIVATE ${INCLUDE_DIRECTORIES})
+    target_compile_options(Tests PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TestClock.h)
+    target_link_libraries(Tests PRIVATE Opus SILK Speex Threads::Threads -ldl -no-pie)
 endif()

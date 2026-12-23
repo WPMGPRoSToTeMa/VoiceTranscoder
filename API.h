@@ -75,4 +75,5 @@ public:
 extern Event<size_t> g_OnClientStartSpeak;
 extern Event<size_t> g_OnClientStopSpeak;
 
+extern size_t GetResamplerRoom(size_t inSampleCount);
 extern VoiceTranscoderAPI g_voiceTranscoderAPI;

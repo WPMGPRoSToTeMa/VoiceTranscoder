@@ -10,6 +10,8 @@
 #include <CRC32.h>
 #include <SteamID.h>
 #include <opus.h>
+#include "../VoiceCodecs/SILK/SKP_Silk_SigProc_FIX.h"
+#include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -24,6 +26,9 @@ extern cvar_t *g_pcvarVoiceEnable, *g_pcvarVoiceQuality, *g_pcvarMaxDelta, *g_pc
 // ==================== the imitated engine ====================
 
 const size_t TALKER = 1, STEAM_LISTENER = 2, OLD_LISTENER = 3, SECOND_TALKER = 4;
+
+// Where PlaySound looks for its files
+const char GAME_FOLDER[] = "/tmp";
 
 static client_t g_clients[MAX_CLIENTS];
 static edict_t g_edicts[MAX_CLIENTS + 1];
@@ -99,6 +104,7 @@ static void StartEngine() {
 	gpMetaGlobals = &metaGlobals;
 
 	metaUtilFuncs.pfnLogMessage = &LogMessage;
+	metaUtilFuncs.pfnGetGameInfo = [](plid_t plugin, ginfo_t tag) { return GAME_FOLDER; };
 	gpMetaUtilFuncs = &metaUtilFuncs;
 
 	g_engfuncs.pfnCmd_Argv = [](int index) { return size_t(index) < g_command.size() ? g_command[index] : ""; };
@@ -668,6 +674,215 @@ static void TestVoiceQuality() {
 	}
 }
 
+// ==================== PlaySound ====================
+
+static void Append(Packet &bytes, const void *data, size_t size) {
+	bytes.insert(bytes.end(), (const uint8_t *)data, (const uint8_t *)data + size);
+}
+
+// One chunk of a WAV file. The size in its header can be a wrong one
+static Packet Chunk(const char *id, const Packet &content, uint32_t size) {
+	Packet bytes;
+	Append(bytes, id, 4);
+	Append(bytes, &size, sizeof(size));
+	Append(bytes, content.data(), content.size());
+	return bytes;
+}
+
+static Packet Chunk(const char *id, const Packet &content) {
+	return Chunk(id, content, uint32_t(content.size()));
+}
+
+static Packet FormatChunk(uint16_t formatTag, uint32_t sampleRate, uint16_t bitDepth) {
+	const uint16_t channels = 1, blockSize = bitDepth / 8;
+	const uint32_t bytesPerSecond = sampleRate * blockSize;
+	Packet content;
+	Append(content, &formatTag, sizeof(formatTag));
+	Append(content, &channels, sizeof(channels));
+	Append(content, &sampleRate, sizeof(sampleRate));
+	Append(content, &bytesPerSecond, sizeof(bytesPerSecond));
+	Append(content, &blockSize, sizeof(blockSize));
+	Append(content, &bitDepth, sizeof(bitDepth));
+	return Chunk("fmt ", content);
+}
+
+// The same with the extensible format tag: the real one is in the SubFormat
+static Packet ExtensibleFormatChunk(uint16_t subFormat, uint32_t sampleRate, uint16_t bitDepth) {
+	Packet chunk = FormatChunk(0xFFFE, sampleRate, bitDepth);
+	Packet content(chunk.begin() + 8, chunk.end());
+	content.resize(40);
+	memcpy(&content[24], &subFormat, sizeof(subFormat));
+	return Chunk("fmt ", content);
+}
+
+static Packet Wav(const std::vector<Packet> &chunks) {
+	Packet content = {'W', 'A', 'V', 'E'};
+	for (const auto &chunk : chunks) {
+		Append(content, chunk.data(), chunk.size());
+	}
+	return Chunk("RIFF", content);
+}
+
+static Packet Bytes(const std::vector<int16_t> &samples) {
+	Packet bytes;
+	Append(bytes, samples.data(), samples.size() * sizeof(samples[0]));
+	return bytes;
+}
+
+static void Play(const Packet &file) {
+	const std::string path = std::string(GAME_FOLDER) + "/VTC_Test.wav";
+	FILE *stream = fopen(path.c_str(), "wb");
+	fwrite(file.data(), 1, file.size(), stream);
+	fclose(stream);
+
+	g_playSounds.clear();
+	g_logLineCount = 0;
+	g_lastLogLine.clear();
+	// A search that never ends must fail the tests, not stall them
+	fflush(stdout);
+	alarm(5);
+	g_voiceTranscoderAPI.PlaySound(0, "VTC_Test.wav");
+	alarm(0);
+	remove(path.c_str());
+}
+
+static size_t GetResampledCount(size_t sampleCount, uint32_t inSampleRate, uint32_t outSampleRate) {
+	return size_t(ceil(double(sampleCount) * (double(outSampleRate) / double(inSampleRate))));
+}
+
+static std::vector<int16_t> Resample(const std::vector<int16_t> &samples, uint32_t inSampleRate, uint32_t outSampleRate) {
+	const size_t resampledCount = GetResampledCount(samples.size(), inSampleRate, outSampleRate);
+	std::vector<int16_t> resampled(resampledCount + GetResamplerRoom(samples.size()));
+	SKP_Silk_resampler_state_struct resampler;
+	SKP_Silk_resampler_init(&resampler, inSampleRate, outSampleRate);
+	SKP_Silk_resampler(&resampler, resampled.data(), samples.data(), samples.size());
+	resampled.resize(resampledCount);
+	return resampled;
+}
+
+static void CheckPlayed(const Packet &file, const std::vector<int16_t> &samples, uint32_t sampleRate, const std::string &what) {
+	const std::vector<int16_t> samples8k = Resample(samples, sampleRate, 8000), samples16k = Resample(samples, sampleRate, 16000);
+
+	Play(file);
+	bool isPlayed = g_playSounds.size() == 1 && g_logLineCount == 0 && g_playSounds[0].samples8k == samples8k && g_playSounds[0].samples16k == samples16k;
+	Check(isPlayed, "PlaySound, " + what + ": " + std::to_string(samples.size()) + " samples are played"
+		+ (g_logLineCount != 0 ? ", got: " + g_lastLogLine : ""));
+	g_playSounds.clear();
+}
+
+static void CheckRefused(const Packet &file, const std::string &reason, const std::string &what) {
+	Play(file);
+	Check(g_playSounds.empty() && g_logLineCount == 1 && g_lastLogLine == "Skipped the sound VTC_Test.wav: " + reason,
+		"PlaySound, " + what + " is refused, got: " + g_lastLogLine);
+	g_playSounds.clear();
+}
+
+static void TestPlaySound() {
+	const std::vector<int16_t> speech = Speech(16000, 0.5, 6000);
+	const Packet data = Bytes(speech), format = FormatChunk(1, 16000, 16);
+
+	CheckPlayed(Wav({format, Chunk("data", data)}), speech, 16000, "16 bits at 16000 Hz");
+	const std::vector<int16_t> speech44k = Speech(44100, 0.5, 6000);
+	CheckPlayed(Wav({FormatChunk(1, 44100, 16), Chunk("data", Bytes(speech44k))}), speech44k, 44100, "16 bits at 44100 Hz");
+	const std::vector<int16_t> speech11k = Speech(11111, 2, 6000);
+	CheckPlayed(Wav({FormatChunk(1, 11111, 16), Chunk("data", Bytes(speech11k))}), speech11k, 11111, "16 bits at the uncommon 11111 Hz");
+	Packet data8;
+	std::vector<int16_t> speech8;
+	for (int16_t sample : Speech(8000, 0.5, 6000)) {
+		data8.push_back(uint8_t(sample / 256 + 128));
+		speech8.push_back(int16_t(sample / 256 * 256));
+	}
+	CheckPlayed(Wav({FormatChunk(1, 8000, 8), Chunk("data", data8)}), speech8, 8000, "8 bits at 8000 Hz");
+	CheckPlayed(Wav({ExtensibleFormatChunk(1, 16000, 16), Chunk("data", data)}), speech, 16000, "the extensible format with PCM in it");
+
+	Packet notWav;
+	while (notWav.size() < 4096) {
+		Append(notWav, "This is not a sound. ", 21);
+	}
+	CheckRefused(notWav, "it is not a WAV file", "a text");
+	CheckRefused({}, "it is not a WAV file", "an empty file");
+	CheckRefused(Wav({}), "it has no fmt chunk", "a WAV without chunks");
+	CheckRefused(Wav({format}), "it has no data chunk", "a WAV that ends after the fmt chunk");
+	CheckRefused(Wav({format, Chunk("LIST", {1, 2, 3, 4}, 0xFFFFFFF0), Chunk("data", data)}), "it has no data chunk", "a chunk longer than the file");
+	CheckRefused(Wav({Chunk("data", data), format}), "it has no fmt chunk before the data chunk", "a data chunk before the fmt chunk");
+	CheckRefused(Wav({Packet(format.begin(), format.end() - 2)}), "its fmt chunk is cut short", "a WAV that ends inside the fmt chunk");
+	CheckRefused(Wav({format, Chunk("data", {1})}), "it has no samples", "a data chunk of one byte");
+	for (uint32_t sampleRate : {0u, 7999u, 192001u, 0xFFFFFFFFu}) {
+		CheckRefused(Wav({FormatChunk(1, sampleRate, 16), Chunk("data", data)}),
+			"its sample rate of " + std::to_string(sampleRate) + " Hz cannot be converted", "a sample rate of " + std::to_string(sampleRate));
+	}
+	CheckRefused(Wav({FormatChunk(3, 16000, 32), Chunk("data", data)}), "its format is 3, only 1 (PCM) can be played", "the float format");
+	CheckRefused(Wav({ExtensibleFormatChunk(3, 16000, 32), Chunk("data", data)}), "its format is 3, only 1 (PCM) can be played",
+		"the extensible format with float in it");
+	CheckRefused(Wav({FormatChunk(1, 16000, 24), Chunk("data", data)}), "it has 24 bits per sample, only 8 and 16 can be played", "24 bits per sample");
+
+	const std::string text = "the data in this text is not the sound";
+	CheckPlayed(Wav({format, Chunk("LIST", Packet(text.begin(), text.end())), Chunk("odd ", {1, 2, 3}), {0}, Chunk("data", data)}), speech, 16000,
+		"other chunks before the data chunk");
+	Packet oddData = data;
+	oddData.push_back(1);
+	CheckPlayed(Wav({format, Chunk("data", oddData)}), speech, 16000, "half a sample at the end");
+	CheckPlayed(Wav({format, Chunk("data", data, 0xFFFFFFFF)}), speech, 16000, "a data size of 0xFFFFFFFF");
+}
+
+// The number of samples that the resampler writes: up to the last one that differs from what was in the buffer.
+// A sample can be equal to that by chance, so there are two runs with a different value in it
+static size_t GetWrittenCount(const std::vector<int16_t> &samples, size_t sampleCount, uint32_t inSampleRate, uint32_t outSampleRate) {
+	const size_t FAR_MORE_ROOM = 2000;
+	static std::vector<int16_t> resampled;
+	size_t writtenCount = 0;
+	for (int16_t untouched : {0x5555, 0x2AAA}) {
+		resampled.assign(GetResampledCount(sampleCount, inSampleRate, outSampleRate) + FAR_MORE_ROOM, untouched);
+		SKP_Silk_resampler_state_struct resampler;
+		SKP_Silk_resampler_init(&resampler, inSampleRate, outSampleRate);
+		SKP_Silk_resampler(&resampler, resampled.data(), samples.data(), sampleCount);
+
+		size_t count = resampled.size();
+		while (count > writtenCount && resampled[count - 1] == untouched) {
+			count--;
+		}
+		writtenCount = count;
+	}
+	return writtenCount;
+}
+
+static void TestResamplerRoom() {
+	// The samples too many add up over the length of a sound, so some rates are also tried with a long one
+	const size_t LONG_SOUND = 100003;
+	const std::vector<int16_t> speech = Speech(16000, 7, 6000);
+	int caseCount = 0, outsideCount = 0, worstExcess = 0, smallestMargin = 1000;
+	std::string worst;
+	auto checkRoom = [&](size_t sampleCount, uint32_t inSampleRate, uint32_t outSampleRate) {
+		int excess = int(GetWrittenCount(speech, sampleCount, inSampleRate, outSampleRate)) - int(GetResampledCount(sampleCount, inSampleRate, outSampleRate));
+		int margin = int(GetResamplerRoom(sampleCount)) - excess;
+		if (excess > worstExcess) {
+			worstExcess = excess;
+			worst = std::to_string(sampleCount) + " samples from " + std::to_string(inSampleRate) + " to " + std::to_string(outSampleRate) + " Hz";
+		}
+		smallestMargin = min(smallestMargin, margin);
+		outsideCount += margin < 0;
+		caseCount++;
+	};
+	for (uint32_t inSampleRate = 8000; inSampleRate <= 192000; inSampleRate++) {
+		for (uint32_t outSampleRate : {8000, 16000}) {
+			for (size_t sampleCount : {1, 300, 481, 1441, 3000}) {
+				checkRoom(sampleCount, inSampleRate, outSampleRate);
+			}
+		}
+	}
+	std::vector<uint32_t> longSoundRates = {9078, 11111, 47997};
+	for (uint32_t inSampleRate = 8001; inSampleRate <= 192000; inSampleRate += 1777) {
+		longSoundRates.push_back(inSampleRate);
+	}
+	for (uint32_t inSampleRate : longSoundRates) {
+		for (uint32_t outSampleRate : {8000, 16000}) {
+			checkRoom(LONG_SOUND, inSampleRate, outSampleRate);
+		}
+	}
+	Check(outsideCount == 0, "the resampler stays inside its room in " + std::to_string(caseCount) + " cases. It writes up to " + std::to_string(worstExcess)
+		+ " samples too many (" + worst + "), and at least " + std::to_string(smallestMargin) + " samples of room are left");
+}
+
 int main() {
 	StartEngine();
 
@@ -683,6 +898,8 @@ int main() {
 	TestStatus();
 	TestSilkRoom();
 	TestVoiceQuality();
+	TestPlaySound();
+	TestResamplerRoom();
 
 	printf(g_failedCount ? "%d FAILED\n" : "all right\n", g_failedCount);
 	return g_failedCount != 0;

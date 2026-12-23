@@ -1,5 +1,18 @@
 # Changelog
 
+## 2017RC7
+
+For Linux servers. To update, stop the server, replace `addons/VoiceTranscoder/VoiceTranscoder.so` and start it again. The settings in `VoiceTranscoder.cfg` have not changed.
+
+### Fixed
+
+- A sound file that is not a WAV file froze the server when a plugin played it, for example with `VTC_PlaySound` of ReAPI. So did some WAV files that were in order. A file that cannot be played is skipped now, and the server log says why.
+- A sound with an uncommon sample rate, for example 11111 Hz, made the module write past the end of its sample buffers, which could crash the server.
+
+### Changed
+
+- Sounds are played from WAV files with PCM of 8 or 16 bits at 8000 to 192000 Hz. A file in another format, for example with 24 bits, was played as noise before. Now it is skipped with a line in the server log.
+
 ## 2017RC6
 
 For Linux servers. To update, stop the server, replace `addons/VoiceTranscoder/VoiceTranscoder.so` and start it again. The settings in `VoiceTranscoder.cfg` have not changed.
